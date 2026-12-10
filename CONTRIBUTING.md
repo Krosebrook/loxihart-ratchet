@@ -1,26 +1,19 @@
-# Contributing
+# Contributing to Loxihart Ratchet
 
-Keep the skills portable and concise. Preserve explicit user intent, independent review, observable evidence, and honest capability fallbacks. Do not add provider-specific tool requirements to the shared workflow or promise capabilities that the host has not supplied.
+Keep runtime scripts free of third-party Python dependencies (`plugins/loxihart-ratchet/skills/ratchet/scripts/` and `scripts/install.py` must run on stock Python 3.10+ with `git`). Maintain strict single-source skill definitions inside `plugins/loxihart-ratchet/skills/` so `scripts/install.py` distributes identical files to every supported agent host.
 
-The canonical skills live in `plugins/loxihart-ratchet/skills/`. Do not maintain hand-copied variants per host; the installer copies the same source. Update both plugin version fields and skill metadata together when releasing.
-
-Run:
+## Required local checks before opening a PR
 
 ```bash
 python3 -m pip install -r requirements-dev.txt
-python3 scripts/validate.py
-python3 -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/validate.py
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 ```
 
-For behavioral changes, evaluate these scenarios in isolated fixture projects:
+## Invariants every change must preserve
 
-- A logic-only refactor with real acceptance tests and no visual gate.
-- A screen change whose reference screenshot is missing: UI must remain blocked.
-- A reviewer returning a concrete failure: implement, snapshot, and rerun gates.
-- Code or plan changed after review: stale evidence cannot close the checkpoint.
-- A host without subagents: an external review packet is prepared; independence is not fabricated.
-- Explicit delegation for two checkpoints: it must not become unlimited autonomy.
-- A retry budget exhausted with a reproducible defect: stop at a concrete decision.
-- A simple typo fix without a Ratchet request: the full workflow should not activate.
-
-A unit test proves a helper invariant, not an LLM's behavior. Report actual host/version/model and limitations when submitting interactive evaluation results. Include a clear description and relevant test evidence with contributions. Keep private runtime artifacts, credentials, and the original user attachments out of patches.
+- Workspace or `plan.json` edits invalidate existing gate passes until a new `snapshot` and fresh gate artifacts are recorded.
+- Out-of-band modifications to `ledger.jsonl`, decision-bearing `state.json` fields, or active gate `reports/*.json` and `evidence/*` files fail hash and replay verification.
+- `review-a` and `review-b` reject self-review by `implementer_session` and reject duplicate reviewer session IDs.
+- All GitHub Actions in `.github/workflows-ready/` remain pinned to full 40-character commit SHAs.
+- Zero `.ratchet/checkpoints/` runtime artifacts, secrets, or `.env` files are staged in commits; intentionally tracked `.ratchet/receipts/*.json` files may be committed when downstream CI verifies receipts.

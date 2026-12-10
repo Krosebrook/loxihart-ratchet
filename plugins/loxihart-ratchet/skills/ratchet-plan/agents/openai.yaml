@@ -1,4 +1,4 @@
 interface:
   display_name: "Ratchet Plan"
-  short_description: "Break a migration, refactor, or feature into observable Ratchet ch"
-  default_prompt: "Use $ratchet-plan for this checkpoint and report evidence and unresolved gates."
+  short_description: "Scope a migration or feature into minimal, testable Ratchet checkpoints."
+  default_prompt: "Use $ratchet-plan to split this task into small verifiable checkpoints."

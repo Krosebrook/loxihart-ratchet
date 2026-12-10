@@ -1,59 +1,67 @@
-import importlib.util
-from contextlib import redirect_stdout
-from io import StringIO
+from __future__ import annotations
+
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-spec = importlib.util.spec_from_file_location("installer", ROOT / "scripts/install.py")
-installer = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(installer)
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+import install  # noqa: E402
 
 
-class InstallTests(unittest.TestCase):
-    def setUp(self):
-        output = redirect_stdout(StringIO())
-        output.__enter__()
-        self.addCleanup(output.__exit__, None, None, None)
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name).resolve()
+class InstallerTests(unittest.TestCase):
+    def test_dry_run_idempotency_dedup_and_collision_guard(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            project = (Path(tmp) / "target").resolve()
+            project.mkdir()
+            (project / ".claude").mkdir()
+            (project / ".claude" / "settings.json").write_text('{"theme":"dark"}\n', encoding="utf-8")
 
-    def test_every_host_receives_complete_skill_and_script(self):
-        for agent, location in installer.TARGETS.items():
-            with self.subTest(agent=agent):
-                project = self.root / agent
-                project.mkdir()
-                self.assertEqual(installer.install(project, [agent]), 6)
-                self.assertTrue((project / location / "ratchet/scripts/checkpoint.py").is_file())
-                self.assertEqual(len(list((project / location).glob("*/SKILL.md"))), 6)
+            dry_logs = install.install_skills(project, ["claude", "codex", "kimi"], dry_run=True)
+            self.assertTrue(all(line.startswith("would-install:") for line in dry_logs))
+            self.assertFalse((project / ".claude" / "skills").exists())
 
-    def test_dry_run_writes_nothing(self):
-        self.assertEqual(installer.install(self.root, ["codex"], True), 6)
-        self.assertEqual(list(self.root.iterdir()), [])
+            live_logs = install.install_skills(project, ["all"], dry_run=False)
+            self.assertTrue(any("installed:" in line for line in live_logs))
+            self.assertTrue((project / ".claude" / "settings.json").is_file())
+            self.assertTrue(
+                (project / ".gemini" / "skills" / "ratchet" / "scripts" / "checkpoint.py").is_file()
+            )
 
-    def test_repeat_install_is_noop(self):
-        installer.install(self.root, ["claude"])
-        self.assertEqual(installer.install(self.root, ["claude"]), 0)
+            repeat_logs = install.install_skills(project, ["claude", "gemini"], dry_run=False)
+            self.assertTrue(all(line.startswith("up-to-date:") for line in repeat_logs))
 
-    def test_shared_destinations_are_deduplicated(self):
-        self.assertEqual(installer.install(self.root, ["codex", "antigravity", "kimi"]), 6)
+            tampered = project / ".claude" / "skills" / "ratchet-plan" / "SKILL.md"
+            tampered.write_text("modified locally\n", encoding="utf-8")
+            with self.assertRaises(install.InstallError):
+                install.install_skills(project, ["claude"], dry_run=False, force=False)
 
-    def test_collision_preflight_prevents_partial_install(self):
-        path = self.root / ".agents/skills/ratchet-memory"
-        path.mkdir(parents=True)
-        (path / "SKILL.md").write_text("User's customized skill", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "differs"):
-            installer.install(self.root, ["codex", "claude"])
-        self.assertFalse((self.root / ".agents/skills/ratchet").exists())
-        self.assertFalse((self.root / ".claude").exists())
-        self.assertEqual((path / "SKILL.md").read_text(encoding="utf-8"), "User's customized skill")
+            forced_logs = install.install_skills(project, ["claude"], dry_run=False, force=True)
+            self.assertTrue(any("installed:" in line for line in forced_logs))
 
-    def test_preserves_existing_agent_config(self):
-        (self.root / "AGENTS.md").write_text("Project instructions", encoding="utf-8")
-        installer.install(self.root, ["codex"])
-        self.assertEqual((self.root / "AGENTS.md").read_text(encoding="utf-8"), "Project instructions")
+    def test_symlink_escape_outside_project_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            base = Path(tmp).resolve()
+            project = base / "project"
+            outside = base / "outside-victim"
+            project.mkdir()
+            (outside / "skills" / "ratchet").mkdir(parents=True)
+            victim_marker = outside / "skills" / "ratchet" / "keep.txt"
+            victim_marker.write_text("must survive\n", encoding="utf-8")
+
+            try:
+                os.symlink(outside, project / ".claude", target_is_directory=True)
+            except OSError:
+                if os.name == "nt":
+                    return
+                raise
+
+            with self.assertRaises(install.InstallError):
+                install.install_skills(project, ["claude"], dry_run=False, force=True)
+            self.assertTrue(victim_marker.is_file())
 
 
 if __name__ == "__main__":

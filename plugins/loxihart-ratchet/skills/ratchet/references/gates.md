@@ -1,14 +1,57 @@
-# Gate contract and manual fallback
+# Gate contracts and report schema
 
-For the current checkpoint, preserve the plan, reference, acceptance criteria, implementer session, revision identifier, and authorization scope. Use the helper's fingerprint when available; a manual revision must be labeled manual and tied to an inspectable diff/commit.
+Every checkpoint runs an ordered sequence of gates bound to a single workspace `revision` SHA-256 digest:
 
-Each report contains gate, revision, verdict, actor, actual session identifier, summary, unresolved findings, and evidence artifacts. Verdicts are `pass`, `fail`, or `blocked`. A passing report has no unresolved findings. Accepted tradeoffs need explicit reasoning and scope in the summary, not erased history.
+1. `behavior` (mandatory; prefer `run-gate` so command exit status, output logs, and hygiene checks are archived automatically, or `record` with captured runtime output files)
+2. `ui` (mandatory when `plan.ui` is `true`; omitted only when `plan.ui` is `false` with `ui_skip_reason`)
+3. `review-a` (mandatory, isolated session `!= implementer_session`, 3-layer adversarial contract enforced)
+4. `review-b` (mandatory, isolated session `!= implementer_session` and `!= review-a.session`, anti-rubber-stamp enforced)
+5. `approval` (mandatory, `authority` in `["human", "explicit-delegation"]`)
 
-1. Behavior: each acceptance criterion has an observed result and repeatable procedure. Keep command output, exit code, environment, and coverage.
-2. UI: comparable reference/candidate screenshots were actually inspected. Record setup, states, differences, and limitations. Only logic-only changes can omit this gate with a specific plan reason.
-3. Adversarial: two independent sessions review the same revision. Record initial verdicts separately and keep actual reviewer reports. The implementer cannot provide either independent verdict. Reviewers may share a model but not the implementation context or each other's initial conclusions.
-4. Approval: preserve the engineer's actual message or the prior explicit delegation covering this checkpoint. Record authority as `human` or `explicit-delegation`; a fabricated transcript or blanket inference from “implement this” is invalid.
+## Executable behavior gate (`run-gate`)
 
-If any gate fails, correct the implementation and rerun checks for the new revision. Missing tools leave a gate blocked. Keep history and bounded retry accounting. At the retry limit, present the issue and a concrete next decision rather than looping indefinitely.
+Instead of hand-authoring `behavior` JSON reports, run the command through `checkpoint.py`:
 
-For manual operation, put the same information in Markdown files under `.ratchet/`, track each artifact and revision explicitly, and disclose that automated freshness checks did not run. Do not mark the whole checkpoint complete while any applicable gate is missing. The process is only as trustworthy as its observations and reviewers.
+```bash
+python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math \
+  run-gate --gate behavior --actor claude-code --session impl-session-01 \
+  --cmd "python3 -m unittest discover -s tests -v" --check-slop
+```
+
+`run-gate` executes the command in an isolated process group, verifies that no tracked or unignored files mutated during test execution, scans dirty and untracked files for high-confidence secrets (and em-dashes or bracket placeholders when `--check-slop` is set), writes command logs into `evidence/`, and appends the `pass`, `fail`, or `blocked` event into `ledger.jsonl`.
+
+## 3-layer adversarial review report (`review-a` and `review-b`)
+
+```json
+{
+  "gate": "review-a",
+  "revision": "<64-char-workspace-sha256>",
+  "verdict": "pass",
+  "actor": "gemini-4-carbon",
+  "session": "critic-session-a",
+  "summary": "Verified integer millisecond refill bounds and monotonic clock step.",
+  "findings": [],
+  "artifacts": [
+    "evidence/review-a-notes.md"
+  ],
+  "adversarial": {
+    "claims": [
+      "[SOURCED] test_limiter.py passes 14/14 cases including zero-capacity burst rejection.",
+      "[GENERATED] Integer millisecond division avoids IEEE-754 drift under sub-millisecond intervals."
+    ],
+    "counterexamples": [
+      "Process suspension exceeding 2^63 ns would wrap fixed-width C timers, though Python int is arbitrary precision."
+    ],
+    "contradictions": [
+      "! None found after checking src/limiter.py callers and public signature."
+    ],
+    "agreement_streak": 1
+  }
+}
+```
+
+When `agreement_streak` reaches `3` or higher, include `"streak_challenge"` (`>= 20` characters) presenting the strongest counter-argument before passing. Set `"require_adversarial_layers": false` in `plan.json` only when migrating legacy minimal fixtures.
+
+## Approval and commit attestation
+
+For `approval`, include `"authority": "human"` (or `"explicit-delegation"` naming the user's prior bounded instruction in `summary` and attached `evidence/`). After closing the checkpoint and committing the reviewed slice, call `attest` to emit `.ratchet/receipts/<slug>.json` (HMAC-signed when `RATCHET_RECEIPT_KEY` is set) and attach a `refs/notes/ratchet` Git note verified with `verify-receipt --require-git-note` (or `--require-hmac` in stateless CI).

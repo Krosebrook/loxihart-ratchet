@@ -1,4 +1,4 @@
 interface:
-  display_name: "Ratchet"
-  short_description: "Deliver migrations, refactors, and substantial features through "
-  default_prompt: "Use $ratchet for this checkpoint and report evidence and unresolved gates."
+  display_name: "Loxihart Ratchet"
+  short_description: "Run hash-chained checkpoints and ordered quality gates for code changes."
+  default_prompt: "Use $ratchet to deliver this change through verified Pawl Ledger checkpoints."

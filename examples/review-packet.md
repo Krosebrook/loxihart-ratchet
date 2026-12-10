@@ -1,12 +1,26 @@
-# Independent reviewer request
+# External adversarial review packet template
 
-Use `ratchet-adversarial-review` in a fresh session. Review this checkpoint without modifying code. Do not inspect the other reviewer's initial verdict.
+Hand this packet to an isolated reviewer session (`review-a` or `review-b`) when the active host cannot spawn subagents automatically:
 
-The implementer supplies:
-- The actual checkpoint plan and acceptance criteria.
-- The exact content revision, baseline commit, and diff.
-- Source/design reference and applicable repository architecture guidance.
-- Behavior and applicable UI evidence, with their runtime setup.
-- One assigned gate: `review-a` or `review-b`.
+```text
+Role: Independent Ratchet adversarial reviewer (assign gate: review-a OR review-b)
+Constraint: Do not modify files and do not read any other reviewer report.
 
-Check correctness, boundaries, architecture, and acceptance coverage. Return a report using the ledger contract, with your actual actor/session, observed findings, and evidence paths. Do not pass based only on the implementer's summary. If you lack the code or runtime needed to assess a criterion, identify that limitation. A different role label inside the implementation conversation is not a fresh session.
+Checkpoint slug: <slug>
+Snapshot revision: <64-char-sha256>
+Reference contract: <plan.reference>
+Acceptance criteria:
+- <criterion 1>
+- <criterion 2>
+
+Inspect:
+1. git status --short --untracked-files=all && git diff HEAD (plus open every untracked path listed)
+2. .ratchet/checkpoints/<slug>/plan.json
+3. .ratchet/checkpoints/<slug>/evidence/
+
+Save your written review notes to .ratchet/checkpoints/<slug>/evidence/<gate>.md, then return JSON with:
+- gate ("review-a" or "review-b"), revision, verdict ("pass" | "fail" | "blocked"), actor, session
+- summary, findings (empty array on "pass"; file, line, trigger, impact on "fail")
+- artifacts: ["evidence/<gate>.md"]
+- adversarial (required on "pass"): claims ("[SOURCED] ..." / "[GENERATED] ..."), counterexamples (>= 15 chars), contradictions ("! ..."), agreement_streak, and streak_challenge (>= 20 chars when agreement_streak >= 3)
+```

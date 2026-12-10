@@ -1,213 +1,1296 @@
 #!/usr/bin/env python3
-"""Local checkpoint evidence ledger. Python 3.10+, Git; no network or LLM calls."""
+"""Loxihart Ratchet Pawl Ledger (v1.0.0 full governance engine).
+
+Zero-dependency Python 3.10+ checkpoint state machine featuring:
+- Append-only SHA-256 hash-chained JSONL event ledger (.ratchet/checkpoints/<id>/ledger.jsonl)
+  with deterministic state.json replay verification and per-checkpoint file locking
+- Executable pre-gate command runner with process-tree timeout cleanup, missing-command
+  blocked diagnostics, and built-in secret + prose-hygiene scanning
+- 3-layer adversarial review contract ([SOURCED]/[GENERATED] claims, counterexamples,
+  contradictions, Agreement Streak challenge, and cross-reviewer anti-rubber-stamp checks)
+- Commit-tree-bound Git notes attestation and ledger-anchored (or HMAC) CI receipt verification
+"""
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
 import re
+import shlex
+import signal
 import subprocess
 import sys
-from datetime import datetime, timezone
+import time
+from typing import Any, Iterator
 from uuid import uuid4
 
+GENESIS_HASH = "0" * 64
+SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+LEDGER_SCHEMA = 2
+VALID_VERDICTS = ("pass", "fail", "blocked")
+VALID_AUTHORITIES = ("human", "explicit-delegation")
+RECEIPT_KEY_ENV = "RATCHET_RECEIPT_KEY"
 
-def digest(data):
-    return hashlib.sha256(data).hexdigest()
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("private-key-header", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
+    ("aws-access-key-id", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("github-pat", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("stripe-live-secret", re.compile(r"\bsk_live_[A-Za-z0-9]{16,}\b")),
+    ("slack-token", re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b")),
+)
 
-
-def encoded(value):
-    return json.dumps(value, sort_keys=True, ensure_ascii=False).encode()
-
-
-def read(path):
-    return json.loads(path.read_text(encoding="utf-8"))
-
-
-def write(path, value):
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    temporary.replace(path)
-
-
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
+SLOP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("em-dash", re.compile(r"\u2014|&mdash;|&#8212;|&#x2014;")),
+    ("unfilled-placeholder", re.compile(r"\[(?:insert|TBD|TODO|company|your name)\b[^\]]{0,30}\]", re.IGNORECASE)),
+)
 
 
-def nonempty(value):
+class PawlError(ValueError):
+    """Deterministic domain validation or state-transition failure."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def sha256_bytes(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+def canonical_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def sha256_json(obj: Any) -> str:
+    return sha256_bytes(canonical_bytes(obj))
+
+
+def compute_receipt_hmac(unsigned_payload: dict[str, Any], secret_key: str) -> str:
+    return hmac.new(secret_key.encode("utf-8"), canonical_bytes(unsigned_payload), hashlib.sha256).hexdigest()
+
+
+def load_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise PawlError(f"Missing required JSON file: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise PawlError(f"Malformed JSON in {path}: {exc}") from exc
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+@contextmanager
+def checkpoint_lock(cp_dir: Path, timeout_sec: float = 10.0) -> Iterator[None]:
+    """Acquire an exclusive cross-process lock file inside cp_dir during ledger mutations."""
+    lock_file = cp_dir / ".pawl.lock"
+    deadline = time.monotonic() + timeout_sec
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+            break
+        except FileExistsError as exc:
+            if time.monotonic() >= deadline:
+                raise PawlError(f"Timed out acquiring checkpoint lock: {lock_file}") from exc
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_file.unlink()
+        except OSError:
+            pass
+
+
+def check_rule(ok: bool, message: str) -> None:
+    if not ok:
+        raise PawlError(message)
+
+
+def is_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def git(root, *args):
-    return subprocess.check_output(["git", "-C", str(root), *args], stderr=subprocess.PIPE)
+def normalize_text(value: str) -> str:
+    return " ".join(value.strip().lower().split())
 
 
-def fingerprint(root, plan):
-    """Hash tracked + nonignored untracked files, including deletions and modes."""
-    require(Path(os.fsdecode(git(root, "rev-parse", "--show-toplevel")).strip()).resolve() == root,
-            "--project must be the Git repository root")
-    names = set(git(root, "ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0"))
-    entries = []
-    for name in sorted(names):
-        if not name or name.startswith(b".ratchet/"):
+def split_command_args(command_str: str, is_windows: bool | None = None) -> list[str]:
+    """Tokenize an executable gate command string without stripping Windows path backslashes."""
+    win_mode = (os.name == "nt") if is_windows is None else is_windows
+    if not win_mode:
+        try:
+            return shlex.split(command_str, posix=True)
+        except ValueError as exc:
+            raise PawlError(f"Invalid command quoting: {exc}") from exc
+
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    in_token = False
+    idx = 0
+    length = len(command_str)
+    while idx < length:
+        ch = command_str[idx]
+        if quote is not None:
+            if ch == "\\" and idx + 1 < length and command_str[idx + 1] == quote:
+                buf.append(quote)
+                idx += 2
+                continue
+            if ch == quote:
+                quote = None
+                idx += 1
+                continue
+            buf.append(ch)
+            idx += 1
             continue
-        path = root / os.fsdecode(name)
-        if path.is_symlink():
-            payload, kind = os.fsencode(os.readlink(path)), "link"
-        elif path.is_file():
-            payload, kind = path.read_bytes(), "executable" if path.stat().st_mode & 0o111 else "file"
-        elif path.is_dir():
-            raise ValueError("Submodules are not fingerprinted; use a separate checkpoint in " + str(path))
+        if ch in ('"', "'"):
+            quote = ch
+            in_token = True
+            idx += 1
+            continue
+        if ch.isspace():
+            if in_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                in_token = False
+            idx += 1
+            continue
+        buf.append(ch)
+        in_token = True
+        idx += 1
+    if quote is not None:
+        raise PawlError(f"Unterminated quote in command string: {command_str}")
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a timed-out verification process and any spawned worker descendants."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.poll() is None:
+            proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+
+
+def run_git(repo_root: Path, *git_args: str) -> bytes:
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(repo_root), *git_args],
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode("utf-8", errors="replace").strip()
+        raise PawlError(f"Git command failed ({' '.join(git_args)}): {stderr or exc.returncode}") from exc
+
+
+def verify_git_root(repo_root: Path) -> None:
+    top = Path(os.fsdecode(run_git(repo_root, "rev-parse", "--show-toplevel")).strip()).resolve()
+    resolved_root = repo_root.resolve()
+    same = os.path.samefile(top, resolved_root) if (top.exists() and resolved_root.exists()) else (top == resolved_root)
+    check_rule(same, "--project must point directly to the Git repository root")
+
+
+def current_head_commit(repo_root: Path, ref: str = "HEAD") -> str:
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", str(repo_root), "rev-parse", f"{ref}^{{commit}}"],
+            stderr=subprocess.PIPE,
+        )
+        return os.fsdecode(out).strip()
+    except subprocess.CalledProcessError:
+        return "UNBORN"
+
+
+def list_candidate_files(repo_root: Path) -> list[str]:
+    raw_paths = run_git(
+        repo_root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"
+    ).split(b"\0")
+    out: list[str] = []
+    for raw in sorted(set(raw_paths)):
+        if not raw or raw.startswith(b".ratchet/"):
+            continue
+        out.append(os.fsdecode(raw))
+    return out
+
+
+def list_tracked_index_modes(repo_root: Path) -> dict[str, str]:
+    """Read tracked Git index file modes so executable bit parity holds on Windows NTFS."""
+    modes: dict[str, str] = {}
+    for raw_entry in run_git(repo_root, "ls-files", "--stage", "-z").split(b"\0"):
+        if not raw_entry or b"\t" not in raw_entry:
+            continue
+        meta, raw_path = raw_entry.split(b"\t", 1)
+        if raw_path.startswith(b".ratchet/"):
+            continue
+        mode_str = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+        modes[os.fsdecode(raw_path)] = mode_str
+    return modes
+
+
+def compute_workspace_digest(repo_root: Path, plan: dict[str, Any]) -> str:
+    """Compute deterministic SHA-256 over tracked/unignored files, modes, and plan."""
+    verify_git_root(repo_root)
+    index_modes = list_tracked_index_modes(repo_root) if os.name == "nt" else {}
+    records: list[list[str]] = []
+    for rel_str in list_candidate_files(repo_root):
+        full = repo_root / rel_str
+        if full.is_symlink():
+            target_bytes = os.fsencode(os.readlink(full))
+            records.append([rel_str, "symlink", sha256_bytes(target_bytes)])
+        elif full.is_file():
+            if os.name == "nt":
+                mode_tag = "executable" if index_modes.get(rel_str) == "100755" else "regular"
+            else:
+                mode_tag = "executable" if (full.stat().st_mode & 0o111) else "regular"
+            records.append([rel_str, mode_tag, sha256_bytes(full.read_bytes())])
+        elif full.is_dir():
+            raise PawlError(f"Nested Git directory or submodule cannot be fingerprinted inline: {full}")
         else:
-            payload, kind = b"", "deleted"
-        entries.append([os.fsdecode(name), kind, digest(payload)])
-    return digest(encoded({"files": entries, "plan": plan}))
+            records.append([rel_str, "deleted", sha256_bytes(b"")])
+    return sha256_json({"plan": plan, "tree": records})
 
 
-def validate_plan(plan):
-    require(isinstance(plan, dict), "Plan must be a JSON object")
-    for field in ("title", "reference", "implementer_session"):
-        require(nonempty(plan.get(field)), "Plan requires " + field)
-    require(isinstance(plan.get("acceptance"), list) and plan["acceptance"]
-            and all(nonempty(x) for x in plan["acceptance"]), "Plan requires observable acceptance criteria")
-    require(type(plan.get("ui")) is bool, "Plan.ui must be true or false")
+def compute_commit_digest(repo_root: Path, commit_sha: str, plan: dict[str, Any]) -> str:
+    """Compute the workspace digest of a committed Git tree to bind attestations to snapshots."""
+    verify_git_root(repo_root)
+    resolved_sha = current_head_commit(repo_root, commit_sha)
+    check_rule(resolved_sha != "UNBORN", f"Cannot resolve Git commit: {commit_sha}")
+    raw_entries = run_git(repo_root, "ls-tree", "-r", "-z", resolved_sha).split(b"\0")
+    parsed: list[tuple[str, str, str]] = []
+    for entry in raw_entries:
+        if not entry or b"\t" not in entry:
+            continue
+        meta, raw_path = entry.split(b"\t", 1)
+        if raw_path.startswith(b".ratchet/"):
+            continue
+        parts = meta.decode("ascii", errors="replace").split()
+        if len(parts) < 3:
+            continue
+        mode_str, obj_type, obj_sha = parts[0], parts[1], parts[2]
+        rel_str = os.fsdecode(raw_path)
+        check_rule(obj_type != "commit", f"Submodule entry cannot be fingerprinted inline: {rel_str}")
+        parsed.append((rel_str, mode_str, obj_sha))
+
+    records: list[list[str]] = []
+    for rel_str, mode_str, obj_sha in sorted(parsed, key=lambda item: item[0]):
+        if mode_str == "120000":
+            blob_bytes = run_git(repo_root, "cat-file", "blob", obj_sha)
+            records.append([rel_str, "symlink", sha256_bytes(blob_bytes)])
+        else:
+            mode_tag = "executable" if mode_str == "100755" else "regular"
+            blob_bytes = run_git(repo_root, "cat-file", "--filters", f"--path={rel_str}", obj_sha)
+            records.append([rel_str, mode_tag, sha256_bytes(blob_bytes)])
+    return sha256_json({"plan": plan, "tree": records})
+
+
+def scan_workspace_hygiene(repo_root: Path, check_slop: bool = False) -> list[str]:
+    """Scan dirty and untracked workspace files (including new subdirectories) for secrets and slop."""
+    status_out = os.fsdecode(
+        run_git(repo_root, "status", "--porcelain", "-z", "--untracked-files=all")
+    ).split("\0")
+    changed: list[str] = []
+    idx = 0
+    while idx < len(status_out):
+        entry = status_out[idx]
+        idx += 1
+        if not entry or len(entry) < 4:
+            continue
+        code = entry[:2]
+        rel = entry[3:]
+        if "R" in code or "C" in code:
+            if idx < len(status_out) and status_out[idx]:
+                rel = status_out[idx]
+            idx += 1
+        if not rel.startswith(".ratchet/"):
+            changed.append(rel)
+
+    findings: list[str] = []
+    for rel in sorted(set(changed)):
+        full = repo_root / rel
+        if not full.is_file() or full.is_symlink():
+            continue
+        try:
+            text = full.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            continue
+        for rule_id, rx in SECRET_PATTERNS:
+            match = rx.search(text)
+            if match:
+                line_no = text.count("\n", 0, match.start()) + 1
+                findings.append(f"secret-hygiene ({rule_id}) in {rel}:{line_no}")
+        if check_slop and full.suffix.lower() in (".md", ".html", ".htm", ".txt"):
+            for rule_id, rx in SLOP_PATTERNS:
+                match = rx.search(text)
+                if match:
+                    line_no = text.count("\n", 0, match.start()) + 1
+                    findings.append(f"prose-hygiene ({rule_id}) in {rel}:{line_no}")
+    return findings
+
+
+def validate_plan_schema(plan: Any) -> dict[str, Any]:
+    check_rule(isinstance(plan, dict), "Checkpoint plan must be a JSON object")
+    for key in ("title", "reference", "implementer_session"):
+        check_rule(is_text(plan.get(key)), f"Plan missing required string field: {key}")
+    criteria = plan.get("acceptance")
+    check_rule(
+        isinstance(criteria, list) and bool(criteria) and all(is_text(item) for item in criteria),
+        "Plan requires a non-empty acceptance array of observable criteria",
+    )
+    check_rule(type(plan.get("ui")) is bool, "Plan field 'ui' must be a strict boolean")
     if not plan["ui"]:
-        require(nonempty(plan.get("ui_skip_reason")), "Logic-only plan requires ui_skip_reason")
-    require(type(plan.get("max_attempts")) is int and 1 <= plan["max_attempts"] <= 20,
-            "max_attempts must be 1..20")
+        check_rule(is_text(plan.get("ui_skip_reason")), "Logic-only checkpoints must state ui_skip_reason")
+    attempts = plan.get("max_attempts")
+    check_rule(
+        type(attempts) is int and 1 <= attempts <= 20,
+        "Plan field 'max_attempts' must be an integer between 1 and 20",
+    )
+    if "require_adversarial_layers" in plan:
+        check_rule(
+            type(plan["require_adversarial_layers"]) is bool,
+            "Plan field 'require_adversarial_layers' must be a strict boolean",
+        )
+    return plan
 
 
-def gates(plan):
-    return ["behavior"] + (["ui"] if plan["ui"] else []) + ["review-a", "review-b", "approval"]
+def ordered_gates(plan: dict[str, Any]) -> list[str]:
+    sequence = ["behavior"]
+    if plan["ui"]:
+        sequence.append("ui")
+    sequence.extend(["review-a", "review-b", "approval"])
+    return sequence
 
 
-def evidence_file(folder, relative):
-    require(nonempty(relative), "Artifact path must be a nonempty string")
-    path = (folder / relative).resolve()
-    require(path.is_relative_to((folder / "evidence").resolve()) and path.is_file(),
-            "Artifacts must be existing files inside this checkpoint's evidence/ directory")
-    require(path.stat().st_size > 0, "Empty artifacts cannot substantiate a verdict")
-    return path
+def validate_adversarial_contract(
+    gate_name: str,
+    report_data: dict[str, Any],
+    prior_review_a: dict[str, Any] | None,
+    require_layers: bool,
+) -> dict[str, str]:
+    """Enforce Loxihart 3-layer adversarial review contract and anti-rubber-stamp independence."""
+    summary_norm = normalize_text(report_data["summary"])
+    if gate_name == "review-b" and prior_review_a:
+        if prior_review_a.get("summary_sha256") == sha256_bytes(summary_norm.encode("utf-8")):
+            raise PawlError("Anti-rubber-stamp failure: review-b summary duplicates review-a verbatim")
+
+    adv = report_data.get("adversarial")
+    if not require_layers and adv is None:
+        return {"claims_sha256": ""}
+
+    check_rule(
+        isinstance(adv, dict),
+        f"{gate_name} requires structured 'adversarial' object (claims, counterexamples, contradictions)",
+    )
+    claims = adv.get("claims")
+    check_rule(
+        isinstance(claims, list) and bool(claims) and all(is_text(c) for c in claims),
+        f"{gate_name} adversarial.claims must be a non-empty list of strings",
+    )
+    for claim in claims:
+        stripped = claim.strip()
+        check_rule(
+            stripped.startswith("[SOURCED] ") or stripped.startswith("[GENERATED] "),
+            f"{gate_name} claim must carry '[SOURCED] ' or '[GENERATED] ' provenance prefix: {stripped[:48]}",
+        )
+
+    counterexamples = adv.get("counterexamples")
+    check_rule(
+        isinstance(counterexamples, list)
+        and bool(counterexamples)
+        and all(is_text(ce) and len(ce.strip()) >= 15 for ce in counterexamples),
+        f"{gate_name} adversarial.counterexamples requires concrete failure scenarios (>=15 chars)",
+    )
+
+    contradictions = adv.get("contradictions")
+    check_rule(
+        isinstance(contradictions, list)
+        and bool(contradictions)
+        and all(is_text(ct) and ct.strip().startswith("! ") for ct in contradictions),
+        f"{gate_name} adversarial.contradictions entries must begin with '! '",
+    )
+
+    streak = adv.get("agreement_streak", 0)
+    check_rule(type(streak) is int and streak >= 0, f"{gate_name} agreement_streak must be a non-negative integer")
+    if streak >= 3:
+        challenge = adv.get("streak_challenge")
+        check_rule(
+            is_text(challenge) and len(challenge.strip()) >= 20,
+            f"{gate_name} has agreement_streak={streak} (>=3) and requires adversarial.streak_challenge (>=20 chars)",
+        )
+
+    claims_digest = sha256_json([normalize_text(c) for c in claims])
+    if gate_name == "review-b" and prior_review_a:
+        if prior_review_a.get("claims_sha256") and prior_review_a.get("claims_sha256") == claims_digest:
+            raise PawlError("Anti-rubber-stamp failure: review-b adversarial.claims duplicate review-a")
+    return {"claims_sha256": claims_digest}
 
 
-def record_valid(folder, record, revision):
-    if record.get("revision") != revision or record.get("verdict") != "pass":
+def append_ledger_event(cp_dir: Path, state: dict[str, Any], event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+    ledger_path = cp_dir / "ledger.jsonl"
+    prev_hash = state.get("chain_tip_sha256") or GENESIS_HASH
+    seq = int(state.get("chain_length", 0)) + 1
+    ts = utc_now()
+    core = {
+        "seq": seq,
+        "timestamp": ts,
+        "event": event_type,
+        "prev_sha256": prev_hash,
+        "payload": payload,
+    }
+    event_hash = sha256_json(core)
+    envelope = {**core, "event_sha256": event_hash}
+    with ledger_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(envelope, sort_keys=True, ensure_ascii=False) + "\n")
+    state["chain_tip_sha256"] = event_hash
+    state["chain_length"] = seq
+    state["updated_at"] = ts
+    state.setdefault("history", []).append({"seq": seq, "event": event_type, "event_sha256": event_hash, **payload})
+    return envelope
+
+
+def verify_ledger_chain(cp_dir: Path, state: dict[str, Any]) -> list[str]:
+    """Verify hash-chain integrity and replay decision-bearing state fields against ledger.jsonl."""
+    if state.get("schema") == 1:
+        return []
+    ledger_path = cp_dir / "ledger.jsonl"
+    if not ledger_path.is_file():
+        return ["Tamper check failed: ledger.jsonl is missing"]
+    lines = [ln for ln in ledger_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not lines:
+        return ["Tamper check failed: ledger.jsonl is empty"]
+
+    expected_prev = GENESIS_HASH
+    last_hash = GENESIS_HASH
+    expected_plan_sha: str | None = None
+    expected_attempts = 0
+    expected_revision: str | None = None
+    expected_closed = False
+    expected_gates: dict[str, dict[str, Any]] = {}
+    gate_keys = (
+        "revision",
+        "verdict",
+        "actor",
+        "session",
+        "summary_sha256",
+        "claims_sha256",
+        "report",
+        "report_sha256",
+        "artifacts",
+    )
+
+    for idx, raw_line in enumerate(lines, start=1):
+        try:
+            row = json.loads(raw_line)
+        except json.JSONDecodeError:
+            return [f"Tamper check failed: malformed JSON at ledger.jsonl line {idx}"]
+        if row.get("seq") != idx:
+            return [f"Tamper check failed: sequence gap at ledger.jsonl line {idx}"]
+        if row.get("prev_sha256") != expected_prev:
+            return [f"Tamper check failed: broken prev_sha256 link at seq {idx}"]
+        payload = row.get("payload")
+        if not isinstance(payload, dict):
+            return [f"Tamper check failed: non-object payload at seq {idx}"]
+        core = {
+            "seq": row.get("seq"),
+            "timestamp": row.get("timestamp"),
+            "event": row.get("event"),
+            "prev_sha256": row.get("prev_sha256"),
+            "payload": payload,
+        }
+        computed = sha256_json(core)
+        if row.get("event_sha256") != computed:
+            return [f"Tamper check failed: event_sha256 mismatch at seq {idx}"]
+        expected_prev = computed
+        last_hash = computed
+
+        ev_type = row.get("event")
+        if ev_type == "init":
+            if idx != 1:
+                return [f"Tamper check failed: unexpected init event at seq {idx}"]
+            expected_plan_sha = payload.get("plan_sha256")
+            expected_attempts = 0
+            expected_revision = None
+            expected_closed = False
+            expected_gates = {}
+        elif ev_type == "snapshot":
+            expected_attempts = int(payload.get("attempt", 0))
+            expected_revision = payload.get("revision")
+            expected_gates = {}
+        elif ev_type == "record":
+            for cleared_gate in payload.get("cleared_downstream", []):
+                expected_gates.pop(cleared_gate, None)
+            g_name = payload.get("gate")
+            if not is_text(g_name):
+                return [f"Tamper check failed: missing gate name in record event at seq {idx}"]
+            expected_gates[str(g_name)] = {k: payload.get(k) for k in gate_keys}
+        elif ev_type == "close":
+            expected_closed = True
+        elif ev_type == "attest":
+            pass
+        else:
+            return [f"Tamper check failed: unknown ledger event '{ev_type}' at seq {idx}"]
+
+    if state.get("chain_length") != len(lines) or state.get("chain_tip_sha256") != last_hash:
+        return ["Tamper check failed: state.json chain tip does not match ledger.jsonl"]
+    if (
+        state.get("attempts") != expected_attempts
+        or state.get("revision") != expected_revision
+        or bool(state.get("closed")) != expected_closed
+        or state.get("gates") != expected_gates
+    ):
+        return ["Tamper check failed: state.json decision fields diverge from verified ledger.jsonl events"]
+
+    plan_path = cp_dir / "plan.json"
+    if expected_plan_sha and plan_path.is_file():
+        try:
+            current_plan_sha = sha256_json(load_json(plan_path))
+        except PawlError:
+            return ["Tamper check failed: plan.json is unreadable or malformed"]
+        if current_plan_sha != expected_plan_sha:
+            return ["Workspace or plan drifted: plan.json differs from initialized ledger plan_sha256"]
+    return []
+
+
+def resolve_evidence_artifact(cp_dir: Path, rel_path: str) -> Path:
+    check_rule(is_text(rel_path), "Artifact relative path must be a non-empty string")
+    evidence_root = (cp_dir / "evidence").resolve()
+    candidate = (cp_dir / rel_path).resolve()
+    check_rule(
+        candidate.is_relative_to(evidence_root) and candidate.is_file(),
+        f"Evidence file must reside inside checkpoint evidence/: {rel_path}",
+    )
+    check_rule(candidate.stat().st_size > 0, f"Evidence file cannot be zero bytes: {rel_path}")
+    return candidate
+
+
+def gate_entry_is_fresh(cp_dir: Path, entry: dict[str, Any], active_revision: str) -> bool:
+    if not entry or entry.get("revision") != active_revision or entry.get("verdict") != "pass":
         return False
     try:
-        if digest((folder / record["report"]).read_bytes()) != record["report_sha256"]:
+        report_file = (cp_dir / entry["report"]).resolve()
+        if not report_file.is_relative_to((cp_dir / "reports").resolve()):
             return False
-        return all(digest(evidence_file(folder, name).read_bytes()) == sha
-                   for name, sha in record["artifacts"].items())
-    except (OSError, ValueError, KeyError):
+        if sha256_bytes(report_file.read_bytes()) != entry["report_sha256"]:
+            return False
+        artifacts = entry.get("artifacts")
+        if not isinstance(artifacts, dict) or not artifacts:
+            return False
+        return all(
+            sha256_bytes(resolve_evidence_artifact(cp_dir, rel).read_bytes()) == expected_sha
+            for rel, expected_sha in artifacts.items()
+        )
+    except (OSError, PawlError, KeyError, TypeError):
         return False
 
 
-def check(root, folder, plan, state):
-    current = fingerprint(root, plan)
-    errors = []
-    if state.get("revision") != current:
-        errors.append("Code or plan changed (or no snapshot); snapshot again and rerun all gates")
-    for gate in gates(plan):
-        if not record_valid(folder, state["gates"].get(gate, {}), current):
-            errors.append(gate + ": missing, failed, or stale evidence")
-    return errors
+def validate_archived_gate_reports(
+    cp_dir: Path,
+    plan: dict[str, Any],
+    state: dict[str, Any],
+    target_revision: str,
+) -> None:
+    """Re-verify every required gate's archived report contract, session separation, and evidence hashes."""
+    check_rule(is_text(target_revision), "Checkpoint has no active snapshot revision")
+    require_layers = bool(plan.get("require_adversarial_layers", True))
+    prior_rev_a_entry: dict[str, Any] | None = None
+
+    for gate_name in ordered_gates(plan):
+        entry = state.get("gates", {}).get(gate_name, {})
+        check_rule(
+            gate_entry_is_fresh(cp_dir, entry, target_revision),
+            f"{gate_name}: missing, failed, or stale gate evidence for snapshot {target_revision[:12]}",
+        )
+        report_data = load_json(cp_dir / entry["report"])
+        check_rule(isinstance(report_data, dict) and report_data.get("gate") == gate_name, f"{gate_name}: archived report mismatch")
+        check_rule(report_data.get("revision") == target_revision, f"{gate_name}: archived report revision mismatch")
+        check_rule(report_data.get("verdict") == "pass", f"{gate_name}: archived report verdict is not pass")
+        check_rule(report_data.get("findings") == [], f"{gate_name}: passing report cannot carry findings")
+        for req_key in ("actor", "session", "summary"):
+            check_rule(is_text(report_data.get(req_key)), f"{gate_name}: archived report missing {req_key}")
+
+        if gate_name in ("review-a", "review-b"):
+            check_rule(
+                report_data["session"].strip() != plan["implementer_session"].strip(),
+                f"{gate_name}: implementer session cannot self-review",
+            )
+            if gate_name == "review-b" and prior_rev_a_entry:
+                check_rule(
+                    report_data["session"].strip() != str(prior_rev_a_entry.get("session", "")).strip(),
+                    "review-a and review-b must execute in distinct reviewer sessions",
+                )
+            validate_adversarial_contract(gate_name, report_data, prior_rev_a_entry, require_layers)
+            if gate_name == "review-a":
+                prior_rev_a_entry = entry
+
+        if gate_name == "approval":
+            check_rule(
+                report_data.get("authority") in VALID_AUTHORITIES,
+                "Approval report requires authority set to 'human' or 'explicit-delegation'",
+            )
 
 
-def execute(args):
-    root = Path(args.project).expanduser().resolve()
-    require(re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", args.checkpoint), "Invalid checkpoint identifier")
-    folder = root / ".ratchet" / "checkpoints" / args.checkpoint
-    require(folder.resolve().is_relative_to(root), "Checkpoint path escapes the project")
-    if args.command == "init":
-        plan = read(Path(args.plan))
-        validate_plan(plan)
-        fingerprint(root, plan)
-        require(not folder.exists(), "Checkpoint already exists")
-        folder.mkdir(parents=True)
-        (folder / "evidence").mkdir()
-        (folder / "reports").mkdir()
-        write(folder / "plan.json", plan)
-        write(folder / "state.json", {"schema": 1, "attempts": 0, "revision": None,
-                                      "closed": False, "gates": {}, "history": []})
-        return {"checkpoint": str(folder), "next": "Implement, then snapshot before collecting evidence"}
-    plan, state = read(folder / "plan.json"), read(folder / "state.json")
-    validate_plan(plan)
-    require(state.get("schema") == 1, "Unsupported ledger schema")
-    if args.command in ("check", "status"):
-        errors = check(root, folder, plan, state)
-        return {"ready": not errors, "closed": state["closed"], "revision": state["revision"],
-                "attempts": state["attempts"], "errors": errors}
-    require(not state["closed"], "Checkpoint closed; create a new checkpoint for follow-up changes")
-    if args.command == "snapshot":
-        require(state["attempts"] < plan["max_attempts"], "Retry budget exhausted; request a scoped budget change")
+def evaluate_readiness(repo_root: Path, cp_dir: Path, plan: dict[str, Any], state: dict[str, Any]) -> list[str]:
+    problems = verify_ledger_chain(cp_dir, state)
+    live_revision = compute_workspace_digest(repo_root, plan)
+    if state.get("revision") != live_revision:
+        problems.append("Workspace or plan drifted from active snapshot; take a fresh snapshot and rerun gates")
+    for gate_name in ordered_gates(plan):
+        recorded = state.get("gates", {}).get(gate_name, {})
+        if not gate_entry_is_fresh(cp_dir, recorded, live_revision):
+            problems.append(f"{gate_name}: missing, failed, or stale gate evidence")
+    return problems
+
+
+@dataclass
+class PawlPaths:
+    repo_root: Path
+    checkpoint_id: str
+    cp_dir: Path
+
+
+def resolve_paths(project_arg: str, checkpoint_arg: str) -> PawlPaths:
+    repo_root = Path(project_arg).expanduser().resolve()
+    check_rule(
+        is_text(checkpoint_arg) and bool(SLUG_PATTERN.fullmatch(str(checkpoint_arg))),
+        "Checkpoint slug must match lowercase kebab-case [a-z0-9-]+",
+    )
+    cp_dir = (repo_root / ".ratchet" / "checkpoints" / checkpoint_arg).resolve()
+    check_rule(cp_dir.is_relative_to(repo_root), "Checkpoint directory escaped repository root")
+    return PawlPaths(repo_root=repo_root, checkpoint_id=checkpoint_arg, cp_dir=cp_dir)
+
+
+def init_checkpoint(paths: PawlPaths, plan_data: dict[str, Any]) -> dict[str, Any]:
+    plan = validate_plan_schema(plan_data)
+    compute_workspace_digest(paths.repo_root, plan)
+    check_rule(not paths.cp_dir.exists(), f"Checkpoint '{paths.checkpoint_id}' already exists")
+    (paths.cp_dir / "evidence").mkdir(parents=True)
+    (paths.cp_dir / "reports").mkdir(parents=True)
+    with checkpoint_lock(paths.cp_dir):
+        atomic_write_json(paths.cp_dir / "plan.json", plan)
+        state: dict[str, Any] = {
+            "schema": LEDGER_SCHEMA,
+            "checkpoint": paths.checkpoint_id,
+            "attempts": 0,
+            "revision": None,
+            "head_commit": current_head_commit(paths.repo_root),
+            "closed": False,
+            "chain_length": 0,
+            "chain_tip_sha256": GENESIS_HASH,
+            "gates": {},
+            "history": [],
+        }
+        append_ledger_event(
+            paths.cp_dir,
+            state,
+            "init",
+            {"plan_sha256": sha256_json(plan), "gates": ordered_gates(plan)},
+        )
+        atomic_write_json(paths.cp_dir / "state.json", state)
+    return {
+        "checkpoint": str(paths.cp_dir),
+        "schema": LEDGER_SCHEMA,
+        "chain_tip_sha256": state["chain_tip_sha256"],
+        "next": "Implement bounded slice, then run snapshot before collecting gate evidence",
+    }
+
+
+def load_checkpoint_pair(cp_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    plan = validate_plan_schema(load_json(cp_dir / "plan.json"))
+    state = load_json(cp_dir / "state.json")
+    check_rule(isinstance(state, dict) and state.get("schema") in (1, LEDGER_SCHEMA), "Unsupported Pawl state schema")
+    chain_errors = verify_ledger_chain(cp_dir, state)
+    check_rule(not chain_errors, "; ".join(chain_errors))
+    return plan, state
+
+
+def snapshot_checkpoint(paths: PawlPaths) -> dict[str, Any]:
+    check_rule(paths.cp_dir.is_dir(), f"Missing checkpoint directory: {paths.cp_dir}")
+    with checkpoint_lock(paths.cp_dir):
+        plan, state = load_checkpoint_pair(paths.cp_dir)
+        check_rule(not state["closed"], "Checkpoint is already closed; initialize a new checkpoint slug")
+        check_rule(
+            state["attempts"] < plan["max_attempts"],
+            f"Retry budget exhausted ({state['attempts']}/{plan['max_attempts']}); stop and request a scoped decision",
+        )
+        digest_hex = compute_workspace_digest(paths.repo_root, plan)
         state["attempts"] += 1
-        state["revision"] = fingerprint(root, plan)
+        state["revision"] = digest_hex
+        state["head_commit"] = current_head_commit(paths.repo_root)
         state["gates"] = {}
-        state["history"].append({"event": "snapshot", "revision": state["revision"]})
-    elif args.command == "record":
-        current = fingerprint(root, plan)
-        require(state["revision"] == current, "Code or plan changed; snapshot and rerun gates")
-        report = read(Path(args.report))
-        require(isinstance(report, dict), "Report must be a JSON object")
-        gate = report.get("gate")
-        require(gate in gates(plan), "Gate is unknown or inapplicable")
-        require(report.get("revision") == current, "Report must name the current snapshot revision")
-        for prior in gates(plan)[:gates(plan).index(gate)]:
-            require(record_valid(folder, state["gates"].get(prior, {}), current),
-                    "Pass earlier gate first: " + prior)
-        require(report.get("verdict") in ("pass", "fail", "blocked"), "Invalid verdict")
-        for field in ("actor", "session", "summary"):
-            require(nonempty(report.get(field)), "Report requires " + field)
-        require(isinstance(report.get("findings"), list), "Report requires findings array")
-        require(report["verdict"] != "pass" or not report["findings"],
-                "Resolve findings before passing; keep accepted tradeoffs in summary")
-        if gate.startswith("review-"):
-            require(report["session"] != plan["implementer_session"], "Self-review is not independent")
-            other = state["gates"].get("review-a", {})
-            if gate == "review-b":
-                require(report["session"] != other.get("session"), "Reviewers must use distinct sessions")
-        if gate == "approval":
-            require(report.get("authority") in ("human", "explicit-delegation"),
-                    "Approval needs a human decision or explicit prior delegation")
-        require(isinstance(report.get("artifacts"), list) and report["artifacts"], "Evidence artifacts required")
-        artifacts = {p: digest(evidence_file(folder, p).read_bytes()) for p in report["artifacts"]}
-        target = "reports/" + gate + "-" + uuid4().hex + ".json"
-        write(folder / target, report)
-        entry = {"revision": current, "verdict": report["verdict"], "session": report["session"],
-                 "report": target, "report_sha256": digest((folder / target).read_bytes()), "artifacts": artifacts}
-        for downstream in gates(plan)[gates(plan).index(gate):]:
-            state["gates"].pop(downstream, None)
-        state["gates"][gate] = entry
-        state["history"].append({"event": "record", "gate": gate, **entry})
-    elif args.command == "close":
-        errors = check(root, folder, plan, state)
-        require(not errors, "; ".join(errors))
+        append_ledger_event(
+            paths.cp_dir,
+            state,
+            "snapshot",
+            {"attempt": state["attempts"], "revision": digest_hex, "head_commit": state["head_commit"]},
+        )
+        atomic_write_json(paths.cp_dir / "state.json", state)
+    return {
+        "revision": state["revision"],
+        "attempts": state["attempts"],
+        "closed": state["closed"],
+        "chain_tip_sha256": state["chain_tip_sha256"],
+    }
+
+
+def _record_gate_report_unlocked(paths: PawlPaths, report_data: dict[str, Any]) -> dict[str, Any]:
+    plan, state = load_checkpoint_pair(paths.cp_dir)
+    check_rule(not state["closed"], "Checkpoint is already closed; initialize a new checkpoint slug")
+    live_revision = compute_workspace_digest(paths.repo_root, plan)
+    check_rule(state.get("revision") == live_revision, "Workspace drifted from snapshot; snapshot again and rerun gates")
+    check_rule(isinstance(report_data, dict), "Gate report must be a JSON object")
+
+    gate_list = ordered_gates(plan)
+    gate_name = report_data.get("gate")
+    check_rule(gate_name in gate_list, f"Unknown or inapplicable gate for this plan: {gate_name}")
+    check_rule(report_data.get("revision") == live_revision, "Report revision does not match current workspace snapshot")
+
+    gate_idx = gate_list.index(gate_name)
+    for earlier_gate in gate_list[:gate_idx]:
+        check_rule(
+            gate_entry_is_fresh(paths.cp_dir, state["gates"].get(earlier_gate, {}), live_revision),
+            f"Prerequisite gate must pass first: {earlier_gate}",
+        )
+
+    verdict = report_data.get("verdict")
+    check_rule(verdict in VALID_VERDICTS, f"Verdict must be one of {VALID_VERDICTS}")
+    for req_key in ("actor", "session", "summary"):
+        check_rule(is_text(report_data.get(req_key)), f"Report missing required string field: {req_key}")
+
+    findings = report_data.get("findings")
+    check_rule(isinstance(findings, list), "Report field 'findings' must be a list")
+    check_rule(verdict != "pass" or len(findings) == 0, "Passing verdict cannot carry unresolved findings")
+
+    adv_meta: dict[str, str] = {}
+    if gate_name in ("review-a", "review-b"):
+        check_rule(
+            report_data["session"].strip() != plan["implementer_session"].strip(),
+            "Implementer session cannot self-review a checkpoint",
+        )
+        rev_a = state["gates"].get("review-a") if gate_name == "review-b" else None
+        if gate_name == "review-b" and rev_a:
+            check_rule(
+                report_data["session"].strip() != str(rev_a.get("session", "")).strip(),
+                "review-a and review-b must execute in distinct reviewer sessions",
+            )
+        if verdict == "pass":
+            require_layers = bool(plan.get("require_adversarial_layers", True))
+            adv_meta = validate_adversarial_contract(gate_name, report_data, rev_a, require_layers)
+
+    if gate_name == "approval":
+        check_rule(
+            report_data.get("authority") in VALID_AUTHORITIES,
+            "Approval requires authority set to 'human' or 'explicit-delegation'",
+        )
+
+    artifact_list = report_data.get("artifacts")
+    check_rule(isinstance(artifact_list, list) and bool(artifact_list), "Report must attach at least one evidence file")
+    artifact_hashes = {
+        rel: sha256_bytes(resolve_evidence_artifact(paths.cp_dir, rel).read_bytes())
+        for rel in artifact_list
+    }
+
+    report_rel = f"reports/{gate_name}-{state['chain_length'] + 1:04d}-{uuid4().hex[:8]}.json"
+    report_dest = paths.cp_dir / report_rel
+    atomic_write_json(report_dest, report_data)
+    report_sha = sha256_bytes(report_dest.read_bytes())
+
+    cleared = []
+    for downstream_gate in gate_list[gate_idx:]:
+        if downstream_gate in state["gates"]:
+            state["gates"].pop(downstream_gate, None)
+            cleared.append(downstream_gate)
+
+    gate_record = {
+        "revision": live_revision,
+        "verdict": verdict,
+        "actor": report_data["actor"],
+        "session": report_data["session"],
+        "summary_sha256": sha256_bytes(normalize_text(report_data["summary"]).encode("utf-8")),
+        "claims_sha256": adv_meta.get("claims_sha256", ""),
+        "report": report_rel,
+        "report_sha256": report_sha,
+        "artifacts": artifact_hashes,
+    }
+    state["gates"][gate_name] = gate_record
+    append_ledger_event(
+        paths.cp_dir,
+        state,
+        "record",
+        {"gate": gate_name, "cleared_downstream": cleared, **gate_record},
+    )
+    atomic_write_json(paths.cp_dir / "state.json", state)
+    return {
+        "revision": state["revision"],
+        "attempts": state["attempts"],
+        "closed": state["closed"],
+        "gate": gate_name,
+        "verdict": verdict,
+        "chain_tip_sha256": state["chain_tip_sha256"],
+    }
+
+
+def record_gate_report(paths: PawlPaths, report_data: dict[str, Any]) -> dict[str, Any]:
+    check_rule(paths.cp_dir.is_dir(), f"Missing checkpoint directory: {paths.cp_dir}")
+    with checkpoint_lock(paths.cp_dir):
+        return _record_gate_report_unlocked(paths, report_data)
+
+
+def run_executable_gate(
+    paths: PawlPaths,
+    gate_name: str,
+    actor: str,
+    session: str,
+    command_str: str,
+    timeout_sec: int = 120,
+    use_shell: bool = False,
+    skip_hygiene: bool = False,
+    check_slop: bool = False,
+) -> dict[str, Any]:
+    """Execute a real verification command in an isolated process group, scan hygiene, and record verdict."""
+    check_rule(paths.cp_dir.is_dir(), f"Missing checkpoint directory: {paths.cp_dir}")
+    with checkpoint_lock(paths.cp_dir):
+        plan, state = load_checkpoint_pair(paths.cp_dir)
+        check_rule(not state["closed"], "Checkpoint is already closed")
+        check_rule(gate_name in ("behavior", "ui"), "run-gate supports executable 'behavior' and 'ui' gates")
+        check_rule(is_text(command_str), "Executable command string cannot be empty")
+        check_rule(1 <= timeout_sec <= 3600, "timeout_sec must be between 1 and 3600 seconds")
+
+        pre_revision = compute_workspace_digest(paths.repo_root, plan)
+        check_rule(state.get("revision") == pre_revision, "Workspace drifted from snapshot; snapshot before run-gate")
+
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["PYTHONUTF8"] = "1"
+        cmd_arg: str | list[str] = command_str if use_shell else split_command_args(command_str)
+        check_rule(bool(cmd_arg), "Executable command string parsed to zero arguments")
+
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        started = time.monotonic()
+        timed_out = False
+        launch_failed = False
+        try:
+            proc = subprocess.Popen(
+                cmd_arg,
+                cwd=paths.repo_root,
+                env=env,
+                shell=use_shell,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                **popen_kwargs,
+            )
+            try:
+                out_str, err_str = proc.communicate(timeout=timeout_sec)
+                exit_code = int(proc.returncode or 0)
+                stdout_txt = out_str or ""
+                stderr_txt = err_str or ""
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                exit_code = 124
+                terminate_process_tree(proc)
+                out_str, err_str = proc.communicate()
+                stdout_txt = out_str or ""
+                stderr_txt = err_str or ""
+        except OSError as exc:
+            launch_failed = True
+            exit_code = 127
+            stdout_txt = ""
+            stderr_txt = str(exc)
+        duration_ms = int((time.monotonic() - started) * 1000)
+
+        post_revision = compute_workspace_digest(paths.repo_root, plan)
+        check_rule(
+            post_revision == pre_revision,
+            "Verification command mutated tracked or unignored files; clean generated artifacts and take a fresh snapshot",
+        )
+
+        findings: list[str] = []
+        if launch_failed:
+            findings.append(f"Command failed to launch ({stderr_txt}): {command_str}")
+        elif timed_out:
+            findings.append(f"Command timed out after {timeout_sec}s: {command_str}")
+        elif exit_code != 0:
+            findings.append(f"Command exited with non-zero status {exit_code}: {command_str}")
+
+        if not skip_hygiene:
+            findings.extend(scan_workspace_hygiene(paths.repo_root, check_slop=check_slop))
+
+        seq_tag = f"{state['chain_length'] + 1:04d}-{uuid4().hex[:6]}"
+        log_rel = f"evidence/{gate_name}-cmd-{seq_tag}.log"
+        meta_rel = f"evidence/{gate_name}-meta-{seq_tag}.json"
+        transcript = (
+            f"$ {command_str}\n"
+            f"exit_code: {exit_code}\n"
+            f"duration_ms: {duration_ms}\n"
+            f"--- stdout ---\n{stdout_txt}\n"
+            f"--- stderr ---\n{stderr_txt}\n"
+        )
+        (paths.cp_dir / log_rel).write_text(transcript, encoding="utf-8")
+        atomic_write_json(
+            paths.cp_dir / meta_rel,
+            {
+                "command": command_str,
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "timed_out": timed_out,
+                "launch_failed": launch_failed,
+                "hygiene_checked": not skip_hygiene,
+                "slop_checked": check_slop,
+                "findings": findings,
+            },
+        )
+
+        if launch_failed:
+            verdict = "blocked"
+        elif not findings:
+            verdict = "pass"
+        else:
+            verdict = "fail"
+
+        summary = (
+            f"Command '{command_str}' exited 0 in {duration_ms}ms with clean workspace hygiene."
+            if verdict == "pass"
+            else f"Command '{command_str}' recorded {verdict} ({len(findings)} finding(s))."
+        )
+        rec = _record_gate_report_unlocked(
+            paths,
+            {
+                "gate": gate_name,
+                "revision": pre_revision,
+                "verdict": verdict,
+                "actor": actor,
+                "session": session,
+                "summary": summary,
+                "findings": findings,
+                "artifacts": [log_rel, meta_rel],
+            },
+        )
+    return {**rec, "exit_code": exit_code, "duration_ms": duration_ms, "findings": findings, "artifacts": [log_rel, meta_rel]}
+
+
+def status_checkpoint(paths: PawlPaths) -> dict[str, Any]:
+    plan = validate_plan_schema(load_json(paths.cp_dir / "plan.json"))
+    state = load_json(paths.cp_dir / "state.json")
+    check_rule(isinstance(state, dict) and state.get("schema") in (1, LEDGER_SCHEMA), "Unsupported Pawl state schema")
+    errors = evaluate_readiness(paths.repo_root, paths.cp_dir, plan, state)
+    return {
+        "ready": len(errors) == 0,
+        "closed": bool(state.get("closed")),
+        "revision": state.get("revision"),
+        "attempts": state.get("attempts", 0),
+        "chain_length": state.get("chain_length", 0),
+        "chain_tip_sha256": state.get("chain_tip_sha256"),
+        "errors": errors,
+    }
+
+
+def close_checkpoint(paths: PawlPaths) -> dict[str, Any]:
+    check_rule(paths.cp_dir.is_dir(), f"Missing checkpoint directory: {paths.cp_dir}")
+    with checkpoint_lock(paths.cp_dir):
+        plan, state = load_checkpoint_pair(paths.cp_dir)
+        check_rule(not state["closed"], "Checkpoint is already closed")
+        errors = evaluate_readiness(paths.repo_root, paths.cp_dir, plan, state)
+        check_rule(not errors, "; ".join(errors))
+        validate_archived_gate_reports(paths.cp_dir, plan, state, str(state["revision"]))
         state["closed"] = True
-        state["history"].append({"event": "close", "revision": state["revision"]})
-    state["updated_at"] = datetime.now(timezone.utc).isoformat()
-    write(folder / "state.json", state)
-    return {"revision": state["revision"], "attempts": state["attempts"], "closed": state["closed"]}
+        append_ledger_event(
+            paths.cp_dir,
+            state,
+            "close",
+            {"revision": state["revision"], "attempts": state["attempts"]},
+        )
+        atomic_write_json(paths.cp_dir / "state.json", state)
+    return {
+        "revision": state["revision"],
+        "attempts": state["attempts"],
+        "closed": True,
+        "chain_tip_sha256": state["chain_tip_sha256"],
+    }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--project", default=".", help="Git repository root")
-    parser.add_argument("--checkpoint", required=True, help="Unique lowercase checkpoint slug")
-    commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init").add_argument("--plan", required=True)
-    for name in ("snapshot", "status", "check", "close"):
-        commands.add_parser(name)
-    commands.add_parser("record").add_argument("--report", required=True)
-    args = parser.parse_args()
+def attest_checkpoint(paths: PawlPaths, commit_ref: str = "HEAD", write_git_note: bool = True) -> dict[str, Any]:
+    """Emit a commit-bound Pawl Receipt JSON and optional refs/notes/ratchet Git note."""
+    check_rule(paths.cp_dir.is_dir(), f"Missing checkpoint directory: {paths.cp_dir}")
+    with checkpoint_lock(paths.cp_dir):
+        plan, state = load_checkpoint_pair(paths.cp_dir)
+        check_rule(bool(state.get("closed")), "Checkpoint must be closed before generating a commit attestation receipt")
+        sealed_revision = str(state.get("revision") or "")
+        validate_archived_gate_reports(paths.cp_dir, plan, state, sealed_revision)
+
+        commit_sha = current_head_commit(paths.repo_root, commit_ref)
+        check_rule(commit_sha != "UNBORN", f"Cannot resolve Git commit for attestation: {commit_ref}")
+        commit_tree_digest = compute_commit_digest(paths.repo_root, commit_sha, plan)
+        check_rule(
+            commit_tree_digest == sealed_revision,
+            "Target commit tree does not match verified checkpoint snapshot; commit the exact reviewed workspace before attesting",
+        )
+
+        receipt_payload: dict[str, Any] = {
+            "schema": LEDGER_SCHEMA,
+            "checkpoint": paths.checkpoint_id,
+            "title": plan["title"],
+            "plan": plan,
+            "revision": sealed_revision,
+            "attempts": state["attempts"],
+            "chain_length": state["chain_length"],
+            "chain_tip_sha256": state["chain_tip_sha256"],
+            "gates_passed": ordered_gates(plan),
+            "attested_commit": commit_sha,
+            "attested_at": utc_now(),
+        }
+        signing_key = os.environ.get(RECEIPT_KEY_ENV, "").strip()
+        if signing_key:
+            receipt_payload["hmac_sha256"] = compute_receipt_hmac(receipt_payload, signing_key)
+        receipt_payload["receipt_sha256"] = sha256_json(
+            {k: v for k, v in receipt_payload.items() if k not in ("receipt_sha256", "hmac_sha256")}
+        )
+
+        receipt_dir = paths.repo_root / ".ratchet" / "receipts"
+        receipt_path = receipt_dir / f"{paths.checkpoint_id}.json"
+        atomic_write_json(receipt_path, receipt_payload)
+
+        note_attached = False
+        if write_git_note:
+            run_git(
+                paths.repo_root,
+                "notes",
+                "--ref=refs/notes/ratchet",
+                "add",
+                "-f",
+                "-m",
+                json.dumps(receipt_payload, sort_keys=True),
+                commit_sha,
+            )
+            note_attached = True
+
+        append_ledger_event(
+            paths.cp_dir,
+            state,
+            "attest",
+            {
+                "attested_commit": commit_sha,
+                "receipt_sha256": receipt_payload["receipt_sha256"],
+                "git_note": note_attached,
+            },
+        )
+        atomic_write_json(paths.cp_dir / "state.json", state)
+    return {
+        "receipt_path": str(receipt_path),
+        "receipt_sha256": receipt_payload["receipt_sha256"],
+        "attested_commit": commit_sha,
+        "git_note": note_attached,
+        "hmac_signed": bool(signing_key),
+    }
+
+
+def verify_receipt_file(
+    repo_root: Path,
+    receipt_file: Path,
+    require_git_note: bool = False,
+    require_hmac: bool = False,
+) -> dict[str, Any]:
+    """Verify a Pawl Receipt against the committed Git tree and trusted checkpoint ledger (or CI HMAC)."""
+    data = load_json(receipt_file)
+    check_rule(isinstance(data, dict) and data.get("schema") == LEDGER_SCHEMA, "Unsupported receipt schema")
+    claimed_sha = data.get("receipt_sha256")
+    check_rule(is_text(claimed_sha) and len(str(claimed_sha)) == 64, "Missing 64-hex receipt_sha256")
+    unsigned = {k: v for k, v in data.items() if k not in ("receipt_sha256", "hmac_sha256")}
+    check_rule(sha256_json(unsigned) == claimed_sha, "Receipt SHA-256 digest mismatch (tampered receipt)")
+
+    receipt_plan = validate_plan_schema(data.get("plan"))
+    expected_gate_order = ordered_gates(receipt_plan)
+    check_rule(
+        data.get("gates_passed") == expected_gate_order,
+        f"Receipt gates_passed must equal plan gate sequence {expected_gate_order}",
+    )
+
+    commit_sha = str(data.get("attested_commit", ""))
+    check_rule(bool(re.fullmatch(r"[0-9a-f]{40}", commit_sha)), "Invalid 40-hex attested_commit in receipt")
+    claimed_revision = str(data.get("revision", ""))
+    check_rule(
+        compute_commit_digest(repo_root, commit_sha, receipt_plan) == claimed_revision,
+        "Attested commit tree does not match receipt revision digest",
+    )
+
+    paths = resolve_paths(str(repo_root), str(data.get("checkpoint", "")))
+    hmac_verified = False
+    if require_hmac:
+        signing_key = os.environ.get(RECEIPT_KEY_ENV, "").strip()
+        check_rule(bool(signing_key), f"{RECEIPT_KEY_ENV} must be set when --require-hmac is enabled")
+        claimed_hmac = str(data.get("hmac_sha256", ""))
+        expected_hmac = compute_receipt_hmac(unsigned, signing_key)
+        check_rule(
+            bool(claimed_hmac) and hmac.compare_digest(claimed_hmac, expected_hmac),
+            "Receipt HMAC signature verification failed",
+        )
+        hmac_verified = True
+
+    if paths.cp_dir.is_dir() or not hmac_verified:
+        check_rule(
+            paths.cp_dir.is_dir(),
+            f"Trusted checkpoint ledger missing at {paths.cp_dir} (cannot verify unanchored receipt without --require-hmac)",
+        )
+        plan, state = load_checkpoint_pair(paths.cp_dir)
+        check_rule(plan == receipt_plan, "Receipt plan differs from trusted checkpoint plan.json")
+        check_rule(bool(state.get("closed")), "Trusted checkpoint ledger is not closed")
+        check_rule(state.get("revision") == claimed_revision, "Receipt revision differs from trusted checkpoint ledger")
+        validate_archived_gate_reports(paths.cp_dir, plan, state, claimed_revision)
+
+        ledger_rows = [
+            json.loads(ln)
+            for ln in (paths.cp_dir / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        close_hashes = {row.get("event_sha256") for row in ledger_rows if row.get("event") == "close"}
+        check_rule(
+            data.get("chain_tip_sha256") in close_hashes,
+            "Receipt chain_tip_sha256 does not match a verified close event in ledger.jsonl",
+        )
+
+    if require_git_note:
+        verify_git_root(repo_root)
+        raw_note = os.fsdecode(run_git(repo_root, "notes", "--ref=refs/notes/ratchet", "show", commit_sha)).strip()
+        note_obj = json.loads(raw_note)
+        check_rule(note_obj.get("receipt_sha256") == claimed_sha, "Git note receipt_sha256 does not match receipt file")
+
+    return {
+        "valid": True,
+        "checkpoint": data.get("checkpoint"),
+        "attested_commit": commit_sha,
+        "receipt_sha256": claimed_sha,
+        "hmac_verified": hmac_verified,
+    }
+
+
+def dispatch_cli(ns: argparse.Namespace) -> dict[str, Any]:
+    if ns.command == "verify-receipt":
+        root = Path(ns.project).expanduser().resolve()
+        return verify_receipt_file(
+            root,
+            Path(ns.receipt).expanduser().resolve(),
+            require_git_note=ns.require_git_note,
+            require_hmac=ns.require_hmac,
+        )
+
+    paths = resolve_paths(ns.project, ns.checkpoint)
+    if ns.command == "init":
+        return init_checkpoint(paths, load_json(Path(ns.plan)))
+    if ns.command == "snapshot":
+        return snapshot_checkpoint(paths)
+    if ns.command == "record":
+        return record_gate_report(paths, load_json(Path(ns.report)))
+    if ns.command == "run-gate":
+        return run_executable_gate(
+            paths,
+            gate_name=ns.gate,
+            actor=ns.actor,
+            session=ns.session,
+            command_str=ns.cmd,
+            timeout_sec=ns.timeout,
+            use_shell=ns.shell,
+            skip_hygiene=ns.skip_hygiene,
+            check_slop=ns.check_slop,
+        )
+    if ns.command in ("status", "check"):
+        return status_checkpoint(paths)
+    if ns.command == "close":
+        return close_checkpoint(paths)
+    if ns.command == "attest":
+        return attest_checkpoint(paths, commit_ref=ns.commit, write_git_note=not ns.no_git_note)
+    raise PawlError(f"Unsupported subcommand: {ns.command}")
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Loxihart Ratchet Pawl Ledger CLI (v1.0.0)")
+    parser.add_argument("--project", default=".", help="Path to target Git repository root")
+    parser.add_argument("--checkpoint", help="Lowercase kebab-case checkpoint slug")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Create a new checkpoint from a JSON plan")
+    p_init.add_argument("--plan", required=True, help="Path to plan JSON file")
+
+    sub.add_parser("snapshot", help="Fingerprint workspace and increment attempt counter")
+
+    p_rec = sub.add_parser("record", help="Validate and append a gate report")
+    p_rec.add_argument("--report", required=True, help="Path to gate report JSON file")
+
+    p_run = sub.add_parser("run-gate", help="Execute a command, scan diff hygiene, archive output, and record gate")
+    p_run.add_argument("--gate", default="behavior", choices=["behavior", "ui"], help="Executable gate name")
+    p_run.add_argument("--actor", required=True, help="Executing agent or engineer identifier")
+    p_run.add_argument("--session", required=True, help="Active execution session identifier")
+    p_run.add_argument("--cmd", required=True, help="Verification command to execute")
+    p_run.add_argument("--timeout", type=int, default=120, help="Timeout in seconds (1..3600)")
+    p_run.add_argument("--shell", action="store_true", help="Run command through system shell")
+    p_run.add_argument("--skip-hygiene", action="store_true", help="Skip built-in secret hygiene scan")
+    p_run.add_argument("--check-slop", action="store_true", help="Block em-dashes and placeholders in changed prose")
+
+    sub.add_parser("status", help="Inspect checkpoint state without failing exit code")
+    sub.add_parser("check", help="Exit 1 when any gate or hash-chain invariant is unmet")
+    sub.add_parser("close", help="Seal checkpoint once every required gate is fresh")
+
+    p_att = sub.add_parser("attest", help="Emit commit-bound Pawl Receipt JSON and optional refs/notes/ratchet Git note")
+    p_att.add_argument("--commit", default="HEAD", help="Git commit ref to attest (default: HEAD)")
+    p_att.add_argument("--no-git-note", action="store_true", help="Write receipt file without mutating Git notes")
+
+    p_ver = sub.add_parser("verify-receipt", help="Verify a Pawl Receipt against commit tree and checkpoint ledger")
+    p_ver.add_argument("--receipt", required=True, help="Path to receipt JSON file")
+    p_ver.add_argument("--require-git-note", action="store_true", help="Require matching refs/notes/ratchet Git note")
+    p_ver.add_argument("--require-hmac", action="store_true", help=f"Verify HMAC-SHA256 using {RECEIPT_KEY_ENV} in stateless CI")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_arg_parser()
+    ns = parser.parse_args(argv)
     try:
-        result = execute(args)
-        print(json.dumps(result, indent=2))
-        return 1 if args.command == "check" and not result["ready"] else 0
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
-        print("ratchet: " + str(error), file=sys.stderr)
+        if ns.command != "verify-receipt" and not ns.checkpoint:
+            raise PawlError("--checkpoint is required for checkpoint commands")
+        payload = dispatch_cli(ns)
+        print(json.dumps(payload, indent=2))
+        if ns.command == "check" and not payload.get("ready"):
+            return 1
+        if ns.command == "run-gate" and payload.get("verdict") != "pass":
+            return 1
+        return 0
+    except (OSError, PawlError, KeyError, TypeError) as exc:
+        print(f"ratchet: {exc}", file=sys.stderr)
         return 2
 
 
