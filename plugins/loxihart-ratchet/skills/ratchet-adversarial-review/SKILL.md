@@ -1,20 +1,27 @@
 ---
 name: ratchet-adversarial-review
-description: Run an independent adversarial code and evidence audit (`review-a` or `review-b`) on a Ratchet checkpoint in a separate reviewer session.
+description: Run an independent 3-layer adversarial code and evidence audit (`review-a` or `review-b`) on a Ratchet checkpoint in an isolated reviewer session.
 license: MIT
 metadata:
   author: Loxihart
   version: "1.0.0"
 ---
 
-# Independent adversarial review (`ratchet-adversarial-review`)
+# Independent 3-layer adversarial review (`ratchet-adversarial-review`)
 
-Challenge a candidate checkpoint from a fresh session isolated from the implementer. Running two passes inside the implementer's own context is self-review and fails the Pawl Ledger session check.
+Challenge a candidate checkpoint from a fresh session isolated from `implementer_session`. Two passes by the implementer fail the Pawl Ledger self-review guard, and duplicated `review-a` / `review-b` summaries or claims fail the anti-rubber-stamp guard.
 
-## Reviewer protocol
+## Review protocol
 
-- Inspect the exact `git diff`, `plan.json`, surrounding callers, and `.ratchet/checkpoints/<id>/evidence/` artifacts without editing repository files.
-- Do not inspect the sibling reviewer's report (`review-a` vs `review-b`) prior to submitting your initial verdict.
-- Hunt for high-consequence defects: auth or tenant-isolation gaps, race conditions, silent error swallowing, injection sinks, stale cache paths, broken public contracts, and acceptance claims lacking actual evidence in `evidence/`.
-- Separate actionable defects (placed in `findings`, forcing `"verdict": "fail"`) from conscious scope tradeoffs documented in `summary`. Never fabricate nitpicks to appear thorough, and never rubber-stamp unverified diffs.
-- If the host cannot spawn isolated subagent sessions, generate a standalone review packet so the user can run `review-a` and `review-b` in separate agent terminals or human reviews.
+- Audit the exact `git diff`, `plan.json`, surrounding callers, and `.ratchet/checkpoints/<id>/evidence/` files without editing repository source files.
+- Never inspect the sibling reviewer's verdict before submitting your own report.
+- Target concrete failure modes: auth or tenant-isolation leaks, race conditions, swallowed errors, injection sinks, stale caches, broken public signatures, and acceptance checks lacking actual runtime artifacts.
+
+## Required 3-layer adversarial payload on passing reviews
+
+When `"require_adversarial_layers": true` (default in v1.0.0), every passing `review-a` and `review-b` report must include an `"adversarial"` object validated by `checkpoint.py`:
+
+1. `claims`: Non-empty array where every assertion begins with `[SOURCED] ` (citing an exact file, line, or test log) or `[GENERATED] ` (marking reviewer inference).
+2. `counterexamples`: Non-empty array naming concrete mechanical conditions or thresholds (`>= 15` characters each) where the implementation would break or an alternative approach wins.
+3. `contradictions`: Non-empty array where every line begins with `! ` documenting tensions against repository invariants (or `! None found after checking <specific files>`).
+4. `agreement_streak`: Non-negative integer count of consecutive agreements in the review session. At `3` or higher, `streak_challenge` (`>= 20` characters) is mandatory and must state the strongest steelman case against merging.

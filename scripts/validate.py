@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Repository integrity, brand-isolation, manifest parity, and link validator."""
+"""Repository integrity, brand-isolation, MCP self-test, manifest parity, and link validator."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import yaml
 
@@ -19,6 +20,15 @@ EXPECTED_SKILLS = {
     "ratchet-adversarial-review",
     "ratchet-memory",
 }
+REQUIRED_DOCS = (
+    "docs/operator-runbook.md",
+    "docs/end-user-guide.md",
+    "docs/faq.md",
+    "docs/method.md",
+    "docs/installation.md",
+    "docs/compatibility.md",
+    "docs/sources.md",
+)
 FORBIDDEN_BRAND_TOKENS = ("Abstrekkt", "#EC4899", "EC4899", "Spanish editorial")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 ACTION_USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^#\s]+)", re.MULTILINE)
@@ -64,6 +74,12 @@ def check_local_links(md_path: Path) -> None:
 
 
 def validate_repo() -> str:
+    for doc_rel in REQUIRED_DOCS:
+        if not (REPO_ROOT / doc_rel).is_file():
+            fail(f"Missing required documentation file: {doc_rel}")
+    if (REPO_ROOT / "README.es.md").exists():
+        fail("Legacy unmaintained README.es.md must not exist in v1.0.0")
+
     marketplace = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     claude_manifest = json.loads((PLUGIN_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
     codex_manifest = json.loads((PLUGIN_ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
@@ -119,7 +135,15 @@ def validate_repo() -> str:
         if path.suffix.lower() == ".md":
             check_local_links(path)
 
-    return f"Validated {len(EXPECTED_SKILLS)} skills, manifests (v{version}), SHA-pinned workflows, brand isolation, and Markdown links."
+    mcp_launcher = REPO_ROOT / "scripts" / "pawl_mcp.py"
+    proc = subprocess.run([sys.executable, "-B", str(mcp_launcher), "--self-test"], capture_output=True, text=True)
+    if proc.returncode != 0:
+        fail(f"MCP server self-test failed: {proc.stderr or proc.stdout}")
+
+    return (
+        f"Validated {len(EXPECTED_SKILLS)} skills, manifests (v{version}), "
+        f"{len(REQUIRED_DOCS)} docs, MCP stdio server, SHA-pinned workflows, brand isolation, and links."
+    )
 
 
 def main() -> int:

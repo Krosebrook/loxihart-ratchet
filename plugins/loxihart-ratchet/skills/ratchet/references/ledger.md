@@ -1,49 +1,33 @@
-# Pawl Ledger CLI reference
+# Pawl Ledger CLI and MCP reference
 
-`plugins/loxihart-ratchet/skills/ratchet/scripts/checkpoint.py` manages local checkpoint state using only the Python 3.10+ standard library and `git`.
+`plugins/loxihart-ratchet/skills/ratchet/scripts/checkpoint.py` and `pawl_mcp.py` run on the Python 3.10+ standard library and `git`.
 
-## Directory structure in target project
+## Directory layout in target project
 
 ```text
 .ratchet/
   checkpoints/
     <slug>/
       plan.json        # Validated checkpoint scope and acceptance contract
-      state.json       # Current snapshot revision, attempt count, and chain tip
+      state.json       # Active snapshot revision, attempt counter, and chain tip
       ledger.jsonl     # Append-only SHA-256 hash-chained event log
-      evidence/        # Non-empty test logs, screenshots, and approval receipts
+      evidence/        # Non-empty test logs, screenshots, and review artifacts
       reports/         # Archived immutable JSON gate verdicts
+  receipts/
+    <slug>.json        # Signed Pawl Receipt emitted by 'attest' for CI verification
 ```
 
-## Core commands
+## CLI commands
 
-Initialize a checkpoint:
+- `init --plan <plan.json>`: Create a checkpoint and write genesis block `seq=1` to `ledger.jsonl`.
+- `snapshot`: Hash workspace files, modes, and plan into a 64-hex `revision` and increment attempt count.
+- `run-gate --gate behavior --actor <id> --session <sid> --cmd "<command>" [--check-slop]`: Execute command, run diff secret/slop checks, archive logs, and record verdict.
+- `record --report <report.json>`: Validate and record `behavior`, `ui`, `review-a`, `review-b`, or `approval`.
+- `status` / `check`: Verify `ledger.jsonl` hash chain, workspace freshness, and gate completion (`check` exits `1` when incomplete, `2` on tamper or schema error).
+- `close`: Seal the checkpoint once every required gate passes.
+- `attest [--commit HEAD] [--no-git-note]`: Emit `.ratchet/receipts/<slug>.json` and attach `refs/notes/ratchet`.
+- `verify-receipt --receipt <path> [--require-git-note]`: Verify a Pawl Receipt signature and gate set in CI.
 
-```bash
-python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math init --plan plan.json
-```
+## Stdio MCP server (`pawl_mcp.py`)
 
-Snapshot the working tree after implementing the slice:
-
-```bash
-python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math snapshot
-```
-
-Record a gate report:
-
-```bash
-python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math record --report behavior-report.json
-```
-
-Inspect readiness (`status` exits `0`; `check` exits `1` when incomplete or stale, `2` on invalid input or hash-chain tampering):
-
-```bash
-python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math status
-python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math check
-```
-
-Close the checkpoint once all gates pass:
-
-```bash
-python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limiter-int-math close
-```
+Register `scripts/pawl_mcp.py` in any MCP-capable host to expose `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, and `pawl_attest` over JSON-RPC 2.0 `stdio`.

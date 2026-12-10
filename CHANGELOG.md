@@ -2,11 +2,13 @@
 
 ## 1.0.0 (2026-12-10)
 
-Ground-up Loxihart Pawl Ledger v1.0.0 architecture release:
+Full Loxihart Pawl Ledger v1.0.0 architecture overhaul:
 
-- Replaced the flat v0.1 JSON helper with `PawlLedger` (`schema: 2`), introducing an append-only SHA-256 hash-chained event log (`.ratchet/checkpoints/<id>/ledger.jsonl`) and tamper detection between `state.json`, archived reports, and evidence artifacts.
-- Rewrote all six portable skills, project installer, repository validator, examples, and documentation for Loxihart brand isolation (`#026BD2` Blueprint / `#0A0A0C` Carbon) while preserving Claude marketplace rename continuity (`ratchet` -> `loxihart-ratchet`) and full MIT upstream copyright attribution.
-- Removed unmaintained `README.es.md` translation drift and staged `.github/workflows-ready/validate.yml` with 40-char commit-SHA Action pins and SHA-256 verified Gitleaks binary extraction.
+- Hash-chained Pawl Ledger (`schema: 2`) replacing the flat v0.1 JSON helper with an append-only SHA-256 hash-chained event ledger (`.ratchet/checkpoints/<id>/ledger.jsonl`) that verifies sequence continuity, workspace digests, archived report hashes, and evidence files.
+- Executable gate runner (`run-gate`) providing live command execution with timeout bounds, workspace-mutation guards, high-confidence secret-leak detection, and optional `--check-slop` em-dash or placeholder scanning.
+- Three-layer adversarial review validation enforcing `[SOURCED]` and `[GENERATED]` claim provenance, concrete counterexamples, `!` contradictions, Agreement Streak steelman challenges (`>= 3`), and cross-reviewer anti-rubber-stamp checks.
+- Zero-dependency stdio MCP server (`pawl_mcp.py`, `7` JSON-RPC 2.0 tools) plus `attest` and `verify-receipt` (`refs/notes/ratchet` + `.ratchet/receipts/<slug>.json`) for downstream CI enforcement.
+- Added [Operator Runbook](docs/operator-runbook.md), [End-User Guide](docs/end-user-guide.md), and [Common Questions](docs/faq.md); removed unmaintained `README.es.md`; enforced Loxihart brand isolation (`#026BD2` Blueprint / `#0A0A0C` Carbon); staged `.github/workflows-ready/validate.yml` with 40-char commit-SHA Action pins and SHA-256 verified Gitleaks binary extraction.
 
 ## 0.1.0-loxihart.2 (2026-09-25)
 
