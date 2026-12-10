@@ -1,14 +1,38 @@
-# Gate contract and manual fallback
+# Gate contracts and report schema
 
-For the current checkpoint, preserve the plan, reference, acceptance criteria, implementer session, revision identifier, and authorization scope. Use the helper's fingerprint when available; a manual revision must be labeled manual and tied to an inspectable diff/commit.
+Every checkpoint runs an ordered sequence of gates bound to a single workspace `revision` SHA-256 digest:
 
-Each report contains gate, revision, verdict, actor, actual session identifier, summary, unresolved findings, and evidence artifacts. Verdicts are `pass`, `fail`, or `blocked`. A passing report has no unresolved findings. Accepted tradeoffs need explicit reasoning and scope in the summary, not erased history.
+1. `behavior` (mandatory)
+2. `ui` (mandatory when `plan.ui` is `true`; omitted only when `plan.ui` is `false` with `ui_skip_reason`)
+3. `review-a` (mandatory, isolated session `!= implementer_session`)
+4. `review-b` (mandatory, isolated session `!= implementer_session` and `!= review-a.session`)
+5. `approval` (mandatory, `authority` in `["human", "explicit-delegation"]`)
 
-1. Behavior: each acceptance criterion has an observed result and repeatable procedure. Keep command output, exit code, environment, and coverage.
-2. UI: comparable reference/candidate screenshots were actually inspected. Record setup, states, differences, and limitations. Only logic-only changes can omit this gate with a specific plan reason.
-3. Adversarial: two independent sessions review the same revision. Record initial verdicts separately and keep actual reviewer reports. The implementer cannot provide either independent verdict. Reviewers may share a model but not the implementation context or each other's initial conclusions.
-4. Approval: preserve the engineer's actual message or the prior explicit delegation covering this checkpoint. Record authority as `human` or `explicit-delegation`; a fabricated transcript or blanket inference from “implement this” is invalid.
+## Standard gate report JSON
 
-If any gate fails, correct the implementation and rerun checks for the new revision. Missing tools leave a gate blocked. Keep history and bounded retry accounting. At the retry limit, present the issue and a concrete next decision rather than looping indefinitely.
+```json
+{
+  "gate": "behavior",
+  "revision": "<64-char-workspace-sha256>",
+  "verdict": "pass",
+  "actor": "gemini-cli",
+  "session": "impl-session-01",
+  "summary": "All 14 rate-limiter unit and boundary tests passed on Python 3.12.",
+  "findings": [],
+  "artifacts": [
+    "evidence/pytest-limiter.txt"
+  ]
+}
+```
 
-For manual operation, put the same information in Markdown files under `.ratchet/`, track each artifact and revision explicitly, and disclose that automated freshness checks did not run. Do not mark the whole checkpoint complete while any applicable gate is missing. The process is only as trustworthy as its observations and reviewers.
+For `approval`, include `"authority": "human"` (or `"explicit-delegation"` referencing the user's bounded delegation message) and attach the approval note in `evidence/`.
+
+## Invalidation rules
+
+- Any change to tracked files, unignored untracked files, file executable permissions, symlinks, or `plan.json` changes the workspace digest and invalidates every gate.
+- Editing or truncating any file inside `evidence/` or `reports/` breaks its stored SHA-256 digest and marks the gate stale.
+- Recording a new report for an upstream gate (for example `behavior`) clears downstream verdicts (`ui`, `review-a`, `review-b`, `approval`) automatically.
+
+## Manual fallback when Git or Python is absent
+
+When working inside an restricted sandbox lacking Python 3.10+ or Git, maintain the exact same gate sequence in `.ratchet/manual-<slug>.md`, attach raw command transcripts, and label the ledger `MANUAL-UNHASHED` in the engineer handoff.

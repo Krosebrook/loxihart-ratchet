@@ -1,28 +1,28 @@
 {
   "name": "loxihart-ratchet",
-  "version": "0.1.0-loxihart.2",
-  "description": "Checkpoint-driven engineering skills for governed AI delivery. Adapted from jaleco8/helix-skills, inspired by Shopify Helix.",
+  "version": "1.0.0",
+  "description": "Pawl Ledger checkpoint governance for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills.",
   "author": {
-    "name": "Loxihart (Abstrekkt)",
+    "name": "Loxihart",
     "url": "https://github.com/Krosebrook"
   },
   "skills": "./skills/",
   "interface": {
     "displayName": "Loxihart Ratchet",
-    "shortDescription": "Small checkpoints. Evidence before progress.",
-    "longDescription": "Plan, implement, verify, review, and learn through bounded checkpoints that only advance once every gate passes. Portable skills with a local evidence ledger.",
-    "developerName": "Loxihart (Abstrekkt)",
+    "shortDescription": "Hash-chained checkpoints and independent review gates.",
+    "longDescription": "Break risky code changes into small checkpoints backed by a SHA-256 hash-chained Pawl Ledger, runtime evidence, two independent adversarial reviews, and explicit human sign-off.",
+    "developerName": "Loxihart",
     "category": "Productivity",
     "capabilities": [
       "Read",
       "Write"
     ],
     "defaultPrompt": [
-      "Use Ratchet to plan and implement this change.",
-      "Review this checkpoint with Ratchet.",
-      "Resume the last Ratchet checkpoint."
+      "Use Ratchet to plan and verify this change one checkpoint at a time.",
+      "Run an independent adversarial review on the active Ratchet checkpoint.",
+      "Inspect the Pawl Ledger status and resume the active checkpoint."
     ],
-    "brandColor": "#EC4899"
+    "brandColor": "#026BD2"
   },
   "homepage": "https://github.com/Krosebrook/loxihart-ratchet",
   "repository": "https://github.com/Krosebrook/loxihart-ratchet",
@@ -30,9 +30,9 @@
   "keywords": [
     "agent-skills",
     "ratchet",
+    "pawl-ledger",
     "loxihart",
     "code-review",
-    "migration",
     "quality-gates"
   ]
 }

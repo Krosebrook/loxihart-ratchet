@@ -1,10 +1,10 @@
 {
-  "name": "Loxihart Ratchet (Pawl Ledger)",
+  "name": "Loxihart Ratchet (Pawl Ledger v1.0.0)",
   "image": "mcr.microsoft.com/devcontainers/python:3.12",
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
-  "postCreateCommand": "python3 -m pip install -r requirements-dev.txt && python3 scripts/validate.py && python3 -m unittest discover -s tests -v",
+  "postCreateCommand": "python3 -m pip install -r requirements-dev.txt && PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/validate.py && PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v",
   "customizations": {
     "vscode": {
       "extensions": [

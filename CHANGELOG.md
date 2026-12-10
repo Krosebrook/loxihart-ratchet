@@ -1,17 +1,17 @@
 # Changelog
 
+## 1.0.0 (2026-12-10)
+
+Ground-up Loxihart Pawl Ledger v1.0.0 architecture release:
+
+- Replaced the flat v0.1 JSON helper with `PawlLedger` (`schema: 2`), introducing an append-only SHA-256 hash-chained event log (`.ratchet/checkpoints/<id>/ledger.jsonl`) and tamper detection between `state.json`, archived reports, and evidence artifacts.
+- Rewrote all six portable skills, project installer, repository validator, examples, and documentation for Loxihart brand isolation (`#026BD2` Blueprint / `#0A0A0C` Carbon) while preserving Claude marketplace rename continuity (`ratchet` -> `loxihart-ratchet`) and full MIT upstream copyright attribution.
+- Removed unmaintained `README.es.md` translation drift and staged `.github/workflows-ready/validate.yml` with 40-char commit-SHA Action pins and SHA-256 verified Gitleaks binary extraction.
+
 ## 0.1.0-loxihart.2 (2026-09-25)
 
-One plugin instead of two. Removed `cowork/ratchet/`, which repackaged the same method as a second plugin and duplicated four skill names. The six skills in `plugins/loxihart-ratchet/` are the slash commands in Claude Code and Cowork, so no legacy `commands/` folder is needed. The marketplace `renames` map moves existing `ratchet` installs to `loxihart-ratchet`. README now lists the slash commands and no longer places the Codex sentence inside the Cowork paragraph. No changes to skills, ledger, installer, or tests.
-
-Plugin manifests, skill metadata, and the README badge now carry `0.1.0-loxihart.2` so installed plugin caches refresh. CI adds a gitleaks secret scan.
+Consolidated marketplace packaging onto `plugins/loxihart-ratchet/`, added `renames` migration map, synced manifest versions, and added CI Gitleaks scanning.
 
 ## 0.1.0-loxihart.1 (2026-09-24)
 
-Forked from jaleco8/helix-skills 0.1.0 (commit 25ff07b). Renamed Helix to Ratchet across skills, plugin, ledger (`.ratchet/`), installer, and docs; rebranded manifests to Loxihart (Abstrekkt); pointed install and marketplace commands at Krosebrook/loxihart-ratchet. No behavioral changes to the skills, ledger, or installer. Added `cowork/ratchet/`, a Cowork plugin packaging (five commands, five skills; behavior and UI merged into `ratchet-verify`), registered in the marketplace. Upstream history below.
-
-## 0.1.0 — 2026-09-24
-
-Initial community implementation: six portable skills, Codex and Claude plugin manifests, Claude marketplace, nine host installation targets, checkpoint evidence ledger, bilingual entry documentation, usage examples, and automated validation.
-
-Host discovery paths are documentation-backed. Full interactive runs across every host remain unverified.
+Initial fork from `jaleco8/helix-skills@25ff07b` (MIT).

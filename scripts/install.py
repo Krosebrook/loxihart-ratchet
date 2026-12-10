@@ -1,76 +1,129 @@
 #!/usr/bin/env python3
-"""Install Ratchet skills into a project's native skill directory, without dependencies."""
+"""Project-scoped multi-host skill installer for Loxihart Ratchet (stdlib only)."""
 from __future__ import annotations
 
 import argparse
-import hashlib
+import filecmp
 from pathlib import Path
 import shutil
 import sys
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "plugins" / "loxihart-ratchet" / "skills"
-TARGETS = {
-    "codex": ".agents/skills",
-    "claude": ".claude/skills",
-    "gemini": ".gemini/skills",
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SKILLS_SOURCE = REPO_ROOT / "plugins" / "loxihart-ratchet" / "skills"
+
+AGENT_TARGETS: dict[str, str] = {
     "antigravity": ".agents/skills",
-    "grok": ".grok/skills",
-    "opencode": ".opencode/skills",
-    "kimi": ".agents/skills",
-    "qwen": ".qwen/skills",
+    "claude": ".claude/skills",
+    "codex": ".agents/skills",
     "copilot": ".github/skills",
-    "portable": ".agents/skills",
+    "gemini": ".gemini/skills",
+    "grok": ".grok/skills",
+    "kimi": ".agents/skills",
+    "opencode": ".opencode/skills",
+    "qwen": ".qwen/skills",
 }
 
 
-def tree(path):
-    return {str(p.relative_to(path)): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in path.rglob("*") if p.is_file() and "__pycache__" not in p.parts and p.suffix != ".pyc"}
+class InstallError(RuntimeError):
+    """Raised when preflight collision checks or arguments fail."""
 
 
-def install(project, agents, dry_run=False):
-    project = Path(project).expanduser().resolve()
-    if not project.is_dir():
-        raise ValueError("Project must already exist")
-    sources = sorted(p for p in SOURCE.iterdir() if (p / "SKILL.md").is_file())
-    if not sources:
-        raise ValueError("No source skills found")
-    pending = []
-    for relative in sorted({TARGETS[a] for a in agents}):
-        for source in sources:
-            destination = project / relative / source.name
-            if not destination.resolve().is_relative_to(project):
-                raise ValueError("Destination symlink escapes the project: " + str(destination))
-            if destination.is_symlink():
-                raise ValueError("Refusing to replace symlink: " + str(destination))
-            if destination.exists():
-                if not destination.is_dir() or tree(destination) != tree(source):
-                    raise ValueError("Existing skill differs; back it up and remove it before upgrading: " + str(destination))
-            else:
-                pending.append((source, destination))
-    # Check every collision before making any changes.
-    for source, destination in pending:
-        print(("Would install " if dry_run else "Installing ") + str(destination))
-        if not dry_run:
-            shutil.copytree(source, destination, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    if not pending:
-        print("All requested skills are already installed and match this version.")
-    return len(pending)
+def trees_match(src: Path, dst: Path) -> bool:
+    if not dst.is_dir():
+        return False
+    cmp_res = filecmp.dircmp(src, dst, ignore=["__pycache__", ".DS_Store"])
+    if cmp_res.left_only or cmp_res.right_only or cmp_res.funny_files:
+        return False
+    for name in cmp_res.common_files:
+        if not filecmp.cmp(src / name, dst / name, shallow=False):
+            return False
+    return all(trees_match(src / sub, dst / sub) for sub in cmp_res.common_dirs)
 
 
-def main():
+def resolve_destinations(project_dir: Path, agents: list[str]) -> list[Path]:
+    expanded = sorted(AGENT_TARGETS.keys()) if "all" in agents else agents
+    seen: set[Path] = set()
+    ordered: list[Path] = []
+    for agent in expanded:
+        if agent not in AGENT_TARGETS:
+            raise InstallError(f"Unsupported agent target: {agent}")
+        rel = AGENT_TARGETS[agent]
+        dest = (project_dir / rel).resolve()
+        if dest not in seen:
+            seen.add(dest)
+            ordered.append(dest)
+    return ordered
+
+
+def install_skills(project_dir: Path, agents: list[str], dry_run: bool = False, force: bool = False) -> list[str]:
+    if not SKILLS_SOURCE.is_dir():
+        raise InstallError(f"Canonical skills directory missing: {SKILLS_SOURCE}")
+    skill_dirs = sorted(p for p in SKILLS_SOURCE.iterdir() if p.is_dir())
+    destinations = resolve_destinations(project_dir, agents)
+
+    planned_copies: list[tuple[Path, Path]] = []
+    logs: list[str] = []
+
+    for base_dest in destinations:
+        for skill_src in skill_dirs:
+            skill_dst = base_dest / skill_src.name
+            if skill_dst.exists():
+                if trees_match(skill_src, skill_dst):
+                    logs.append(f"up-to-date: {skill_dst}")
+                    continue
+                if not force:
+                    raise InstallError(
+                        f"Refusing to overwrite modified skill at {skill_dst} (pass --force to replace)"
+                    )
+            planned_copies.append((skill_src, skill_dst))
+
+    for skill_src, skill_dst in planned_copies:
+        if dry_run:
+            logs.append(f"would-install: {skill_dst}")
+            continue
+        if skill_dst.exists():
+            shutil.rmtree(skill_dst)
+        skill_dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(
+            skill_src,
+            skill_dst,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".DS_Store"),
+        )
+        logs.append(f"installed: {skill_dst}")
+    return logs
+
+
+def build_parser() -> argparse.ArgumentParser:
+    choices = sorted(AGENT_TARGETS.keys()) + ["all"]
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--agent", action="append", choices=TARGETS, required=True)
-    parser.add_argument("--project", required=True, help="Existing destination project")
-    parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
-    try:
-        install(args.project, args.agent, args.dry_run)
-    except (ValueError, OSError) as error:
-        print("ratchet-install: " + str(error), file=sys.stderr)
+    parser.add_argument(
+        "--agent",
+        action="append",
+        required=True,
+        choices=choices,
+        help="Target coding agent host (repeatable, or 'all')",
+    )
+    parser.add_argument("--project", required=True, help="Target project directory")
+    parser.add_argument("--dry-run", action="store_true", help="Preview destinations without writing")
+    parser.add_argument("--force", action="store_true", help="Overwrite existing skill directories on conflict")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    project_dir = Path(args.project).expanduser().resolve()
+    if not project_dir.is_dir():
+        print(f"install: target project directory does not exist: {project_dir}", file=sys.stderr)
         return 2
-    return 0
+    selected = sorted(AGENT_TARGETS.keys()) if "all" in args.agent else args.agent
+    try:
+        lines = install_skills(project_dir, selected, dry_run=args.dry_run, force=args.force)
+        for line in lines:
+            print(line)
+        return 0
+    except InstallError as exc:
+        print(f"install: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,18 +1,20 @@
 ---
 name: ratchet-adversarial-review
-description: Independently challenge a Ratchet checkpoint for defects, architecture drift, and missing cases. Use as either of two separate reviewer sessions after behavior and applicable UI checks pass.
+description: Run an independent adversarial code and evidence audit (`review-a` or `review-b`) on a Ratchet checkpoint in a separate reviewer session.
 license: MIT
 metadata:
-  author: Loxihart (Abstrekkt); upstream jaleco8/helix-skills
-  version: "0.1.0-loxihart.2"
+  author: Loxihart
+  version: "1.0.0"
 ---
 
-# Independent adversarial review
+# Independent adversarial review (`ratchet-adversarial-review`)
 
-Receive the reference, checkpoint plan, exact snapshot/diff, repository architecture guidance, and evidence. Review in a context separate from the implementer. Two passes by the implementer are self-review, not two independent reviewers. If assigned both reviewer roles in one session, report the independence limitation and prepare a second review packet.
+Challenge a candidate checkpoint from a fresh session isolated from the implementer. Running two passes inside the implementer's own context is self-review and fails the Pawl Ledger session check.
 
-Read surrounding callers and contracts when needed. Seek concrete defects in state/error handling, data integrity, security boundaries, concurrency, duplication, ownership, performance, and accessibility as relevant. Focus on consequences, not style preferences. Identify acceptance criteria not actually demonstrated by the evidence. Existing project guidance takes precedence over invented architecture rules.
+## Reviewer protocol
 
-Do not modify code during the review. Do not read the other reviewer's findings before issuing your initial verdict. Both reviewers may use the same model, but must be independent sessions. Report reproducible findings with file/line, trigger, consequence, severity, and suggested verification. Return `pass` only when no unresolved actionable findings remain; distinguish accepted tradeoffs from bugs. Never invent a finding just to satisfy an adversarial role.
-
-Return gate `review-a` or `review-b`, the snapshot revision, actual actor and session identity, verdict, summary, findings array, and report artifacts. If the host cannot create separate sessions, supply this packet for an external agent or human reviewer and leave the gate pending. Fixes require fresh evidence and fresh review for the new revision.
+- Inspect the exact `git diff`, `plan.json`, surrounding callers, and `.ratchet/checkpoints/<id>/evidence/` artifacts without editing repository files.
+- Do not inspect the sibling reviewer's report (`review-a` vs `review-b`) prior to submitting your initial verdict.
+- Hunt for high-consequence defects: auth or tenant-isolation gaps, race conditions, silent error swallowing, injection sinks, stale cache paths, broken public contracts, and acceptance claims lacking actual evidence in `evidence/`.
+- Separate actionable defects (placed in `findings`, forcing `"verdict": "fail"`) from conscious scope tradeoffs documented in `summary`. Never fabricate nitpicks to appear thorough, and never rubber-stamp unverified diffs.
+- If the host cannot spawn isolated subagent sessions, generate a standalone review packet so the user can run `review-a` and `review-b` in separate agent terminals or human reviews.

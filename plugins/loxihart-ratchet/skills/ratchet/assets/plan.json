@@ -1,13 +1,14 @@
 {
-  "title": "Preserve pagination while replacing the data adapter",
-  "reference": "Existing adapter and its documented public API",
+  "title": "Migrate token Bucket limiter to integer millisecond math",
+  "reference": "src/limiter.py baseline behavior and tests/test_limiter.py contract",
   "acceptance": [
-    "First page returns the expected items and cursor",
-    "Last page returns no next cursor",
-    "Invalid cursor returns the existing typed error"
+    "Burst requests within capacity return allowed=True and exact remaining count",
+    "Requests above capacity return allowed=False and positive retry_after_ms",
+    "Clock monotonic step refills tokens without floating-point drift"
   ],
   "ui": false,
-  "ui_skip_reason": "Only a data adapter changes; no rendered UI or navigation is modified.",
-  "implementer_session": "record-the-actual-implementation-session",
-  "max_attempts": 3
+  "ui_skip_reason": "Backend rate-limiter module only; zero rendered HTML, CSS, or CLI layout changes.",
+  "implementer_session": "impl-session-01",
+  "max_attempts": 3,
+  "require_adversarial_layers": false
 }

@@ -1,17 +1,15 @@
-# Sources and attribution
+# Lineage, sources, and MIT attribution
 
-Reviewed September 24, 2026. Article text and proprietary implementations are not included in this repository.
+Loxihart Ratchet v1.0.0 is engineered and maintained by Loxihart ([Krosebrook/loxihart-ratchet](https://github.com/Krosebrook/loxihart-ratchet)).
 
-- [Helix: The internal tool powering our Shopify app's native migration](https://shopify.engineering/helix), Talha Naqvi, Shopify Engineering, September 21, 2026. Primary source for checkpoints, ordered gates, separate reviewers, engineer approval, and explicitly requested autonomy.
-- [Migrating Shop app from React Native to native](https://shopify.engineering/shop-app-migration), Shopify Engineering, September 10, 2026. Context for parity checks, runtime observation, and keeping plan acceptance attached to the reviewed content.
-- [Native is now the future of mobile at Shopify](https://shopify.engineering/back-to-native), Shopify Engineering. Context for the architectural change; this package does not recommend a specific mobile framework.
-- [career-ops](https://github.com/career-ops-hq/career-ops). Product/distribution inspiration for a public, customizable project used through coding agents. No code or documentation copied.
-- [Agent Skills specification](https://agentskills.io/specification). Interoperable `SKILL.md` metadata and resource layout.
-- [Claude Code plugins reference](https://code.claude.com/docs/en/plugins-reference). Claude manifest and plugin directory conventions.
-- [Agent compatibility sources](compatibility.md). Official skill-discovery documentation for each supported installation target.
+## Open-source lineage
 
-The user-provided Spanish editorial summary informed the initial requirements; the implementation was checked against the primary sources above. The private pasted document itself is not redistributed.
+At `v0.1.0`, the repository began as an MIT-licensed fork of [jaleco8/helix-skills](https://github.com/jaleco8/helix-skills) (`commit 25ff07b`, Copyright (c) 2026 Jesus Leon). All `LICENSE` files preserve upstream MIT copyright notices.
 
-## What this repository adds
+At `v1.0.0`, Loxihart replaced the flat v0.1 JSON state script and upstream skill prose with the hash-chained `.ratchet/checkpoints/<id>/ledger.jsonl` Pawl Ledger (`schema: 2`), SHA-pinned CI workflows, brand-lane validation, and Loxihart governance tooling.
 
-The six-skill decomposition, project installer, JSON ledger format, content fingerprinting, three-attempt default, tests, and templates are this project's implementation. Shopify's internal Helix, Tardis, private architecture, prompts, and model orchestration are not bundled. No affiliation or endorsement is implied. Provider model choices remain with the user and host.
+## Conceptual references
+
+- Talha Naqvi, [Helix: The internal tool powering our Shopify app's native migration](https://shopify.engineering/helix), Shopify Engineering (September 21, 2026). Public engineering article describing small checkpoints and ordered verification gates with dual independent reviews. Loxihart Ratchet is an independent open-source project with zero Shopify code or affiliation.
+- [Agent Skills Specification](https://agentskills.io/specification) for portable `SKILL.md` frontmatter and directory conventions.
+- [Claude Code Plugins Reference](https://code.claude.com/docs/en/plugins-reference) for `.claude-plugin/` manifest schemas.

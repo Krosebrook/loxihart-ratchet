@@ -1,19 +1,19 @@
 {
   "name": "loxihart-ratchet",
   "owner": {
-    "name": "Loxihart (Abstrekkt)"
+    "name": "Loxihart"
   },
   "plugins": [
     {
       "name": "loxihart-ratchet",
       "source": "./plugins/loxihart-ratchet",
-      "description": "Checkpoint-driven engineering skills for governed AI delivery. Adapted from jaleco8/helix-skills, inspired by Shopify Helix."
+      "description": "Pawl Ledger checkpoint governance for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills."
     }
   ],
   "renames": {
     "ratchet": "loxihart-ratchet"
   },
   "metadata": {
-    "description": "Checkpoint-driven engineering skills for governed AI delivery. Adapted from jaleco8/helix-skills, inspired by Shopify Helix."
+    "description": "Pawl Ledger checkpoint governance for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills."
   }
 }

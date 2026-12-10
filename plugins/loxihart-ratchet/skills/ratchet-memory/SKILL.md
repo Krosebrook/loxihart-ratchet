@@ -1,21 +1,20 @@
 ---
 name: ratchet-memory
-description: Capture accepted Ratchet decisions and prepare checkpoint handoffs. Use after a reviewed checkpoint or when resuming a paused Ratchet run, without converting past feedback into new permissions.
+description: Distill verified checkpoint outcomes, architectural constraints, and resumption state after closing or pausing a Ratchet checkpoint.
 license: MIT
 metadata:
-  author: Loxihart (Abstrekkt); upstream jaleco8/helix-skills
-  version: "0.1.0-loxihart.2"
+  author: Loxihart
+  version: "1.0.0"
 ---
 
-# Durable checkpoint memory
+# Checkpoint handoff and memory (`ratchet-memory`)
 
-Read the last checkpoint plan, verdicts, accepted engineer feedback, and commit/diff. Record a concise entry in the project's local `.ratchet/memory.md`:
+Record durable engineering facts discovered during a checkpoint so the next session resumes without re-learning repository traps.
 
-- Decision or lesson and its narrow applicability.
-- Why it was accepted; link the checkpoint revision, evidence, and actual feedback.
-- Known exceptions, remaining issues, and the next checkpoint's starting conditions.
-- Current autonomy scope, expiry/checkpoint limit, and the user message that granted it (if any).
+## Handoff contents
 
-Keep observed facts separate from hypotheses. Do not promote an unreviewed suggestion into architecture policy. Do not copy secrets, private payloads, or sensitive screenshots into shared documentation. Propose a sanitized project rule only when the lesson is reusable and within the user's requested scope.
+- Closed checkpoint slug, final `revision` hash, `chain_tip_sha256`, and Git commit SHA (if committed).
+- Verified repository invariants (commands that run tests, non-obvious schema contracts, rejected approaches and why they failed).
+- Remaining queued checkpoints or exact blocking gate if paused mid-loop.
 
-On resume, verify the current working tree against the recorded snapshot. Reopen stale gates after code, plan, or evidence changes; do not trust a previous green summary. Read only memory relevant to the next slice. Past approval does not authorize a new checkpoint, deployment, or external publication beyond its explicit scope.
+Keep handoff notes factual and concise. Stored notes never grant commit, deploy, or delegation authority beyond explicit instructions in the active user session.
