@@ -14,11 +14,13 @@ Acceptance criteria:
 - <criterion 2>
 
 Inspect:
-1. git status --short && git diff
+1. git status --short --untracked-files=all && git diff HEAD (plus open every untracked path listed)
 2. .ratchet/checkpoints/<slug>/plan.json
 3. .ratchet/checkpoints/<slug>/evidence/
 
-Return JSON matching the Ratchet gate report schema with verdict ("pass" | "fail" | "blocked"),
-your distinct session identifier, concrete findings (file, line, trigger, impact), and saved
-review artifact path under .ratchet/checkpoints/<slug>/evidence/.
+Save your written review notes to .ratchet/checkpoints/<slug>/evidence/<gate>.md, then return JSON with:
+- gate ("review-a" or "review-b"), revision, verdict ("pass" | "fail" | "blocked"), actor, session
+- summary, findings (empty array on "pass"; file, line, trigger, impact on "fail")
+- artifacts: ["evidence/<gate>.md"]
+- adversarial (required on "pass"): claims ("[SOURCED] ..." / "[GENERATED] ..."), counterexamples (>= 15 chars), contradictions ("! ..."), agreement_streak, and streak_challenge (>= 20 chars when agreement_streak >= 3)
 ```

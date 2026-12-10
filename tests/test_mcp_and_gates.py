@@ -4,9 +4,11 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -20,10 +22,12 @@ import pawl_mcp  # noqa: E402
 
 class LoxihartOverhaulTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self.tmp.name) / "overhaul-repo"
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.repo = (Path(self.tmp.name) / "overhaul-repo").resolve()
         self.repo.mkdir()
+        self._py = f'"{Path(sys.executable).as_posix()}"'
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=self.repo, check=True)
         subprocess.run(["git", "config", "user.email", "ci@loxihart.com"], cwd=self.repo, check=True)
         subprocess.run(["git", "config", "user.name", "Loxihart CI"], cwd=self.repo, check=True)
         (self.repo / ".gitignore").write_text(".ratchet/\n__pycache__/\n", encoding="utf-8")
@@ -59,6 +63,28 @@ class LoxihartOverhaulTests(unittest.TestCase):
         (self.repo / ".ratchet" / "checkpoints" / slug / rel).write_text(body, encoding="utf-8")
         return rel
 
+    def test_starter_plan_enforces_adversarial_layers_by_default(self) -> None:
+        starter_path = REPO_ROOT / "plugins" / "loxihart-ratchet" / "skills" / "ratchet" / "assets" / "plan.json"
+        starter_plan = json.loads(starter_path.read_text(encoding="utf-8"))
+        self.assertIs(starter_plan.get("require_adversarial_layers"), True)
+
+    def test_windows_and_posix_command_tokenizer(self) -> None:
+        win_tokens = checkpoint.split_command_args(
+            r"C:\hostedtoolcache\windows\Python\3.13.9\x64\python.exe -B -m unittest test_calc.py",
+            is_windows=True,
+        )
+        self.assertEqual(
+            win_tokens,
+            [r"C:\hostedtoolcache\windows\Python\3.13.9\x64\python.exe", "-B", "-m", "unittest", "test_calc.py"],
+        )
+        quoted_win = checkpoint.split_command_args(
+            '"C:\\Program Files\\Python313\\python.exe" -c "import sys; sys.exit(0)"',
+            is_windows=True,
+        )
+        self.assertEqual(quoted_win, [r"C:\Program Files\Python313\python.exe", "-c", "import sys; sys.exit(0)"])
+        with self.assertRaises(checkpoint.PawlError):
+            checkpoint.split_command_args('python -c "unterminated', is_windows=True)
+
     def test_executable_run_gate_passes(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "exec-pass")
         checkpoint.init_checkpoint(paths, self._strict_plan())
@@ -68,28 +94,45 @@ class LoxihartOverhaulTests(unittest.TestCase):
             gate_name="behavior",
             actor="runner",
             session="impl-strict-01",
-            command_str=f"{sys.executable} -B -m unittest test_calc.py",
+            command_str=f"{self._py} -B -m unittest test_calc.py",
             check_slop=True,
         )
         self.assertEqual(res["verdict"], "pass")
         self.assertEqual(res["exit_code"], 0)
         self.assertEqual(len(res["artifacts"]), 2)
 
-    def test_executable_run_gate_blocks_secrets_and_slop(self) -> None:
+    def test_executable_run_gate_missing_command_records_blocked(self) -> None:
+        paths = checkpoint.resolve_paths(str(self.repo), "exec-missing")
+        checkpoint.init_checkpoint(paths, self._strict_plan())
+        checkpoint.snapshot_checkpoint(paths)
+        res = checkpoint.run_executable_gate(
+            paths,
+            gate_name="behavior",
+            actor="runner",
+            session="impl-strict-01",
+            command_str="nonexistent_ratchet_binary_xyz --version",
+        )
+        self.assertEqual(res["verdict"], "blocked")
+        self.assertEqual(res["exit_code"], 127)
+
+    def test_executable_run_gate_blocks_secrets_in_nested_untracked_dirs_and_slop(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "exec-hygiene")
         checkpoint.init_checkpoint(paths, self._strict_plan())
-        (self.repo / "NOTES.md").write_text("Bad prose \u2014 and key AKIA1234567890ABCDEF\n", encoding="utf-8")
+        (self.repo / "NOTES.md").write_text("Bad prose \u2014 in markdown\n", encoding="utf-8")
+        nested_dir = self.repo / "new_untracked_dir"
+        nested_dir.mkdir()
+        (nested_dir / "key.txt").write_text("leaked AKIA1234567890ABCDEF\n", encoding="utf-8")
         checkpoint.snapshot_checkpoint(paths)
         bad = checkpoint.run_executable_gate(
             paths,
             gate_name="behavior",
             actor="runner",
             session="impl-strict-01",
-            command_str=f"{sys.executable} -B -m unittest test_calc.py",
+            command_str=f"{self._py} -B -m unittest test_calc.py",
             check_slop=True,
         )
         self.assertEqual(bad["verdict"], "fail")
-        self.assertTrue(any("secret-hygiene" in f for f in bad["findings"]))
+        self.assertTrue(any("secret-hygiene" in f and "new_untracked_dir/key.txt" in f for f in bad["findings"]))
         self.assertTrue(any("prose-hygiene" in f for f in bad["findings"]))
 
     def test_executable_run_gate_nonzero_exit_records_fail(self) -> None:
@@ -101,7 +144,7 @@ class LoxihartOverhaulTests(unittest.TestCase):
             gate_name="behavior",
             actor="runner",
             session="impl-strict-01",
-            command_str=f"{sys.executable} -c 'import sys; sys.exit(3)'",
+            command_str=f"{self._py} -c 'import sys; sys.exit(3)'",
         )
         self.assertEqual(res["verdict"], "fail")
         self.assertEqual(res["exit_code"], 3)
@@ -116,23 +159,32 @@ class LoxihartOverhaulTests(unittest.TestCase):
                 gate_name="behavior",
                 actor="runner",
                 session="impl-strict-01",
-                command_str=f"{sys.executable} -c \"open('dirty.txt','w').write('mutated')\"",
+                command_str=f"{self._py} -c \"open('dirty.txt','w').write('mutated')\"",
             )
 
-    def test_executable_run_gate_timeout_records_fail(self) -> None:
+    def test_executable_run_gate_timeout_kills_descendant_workers(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "exec-timeout")
         checkpoint.init_checkpoint(paths, self._strict_plan())
         checkpoint.snapshot_checkpoint(paths)
+        spawner_script = Path(self.tmp.name) / "spawn_worker.py"
+        spawner_script.write_text(
+            "import subprocess, sys, time\n"
+            "subprocess.Popen([sys.executable, '-c', \"import time; time.sleep(1.8); open('late_worker.txt','w').write('x')\"])\n"
+            "time.sleep(5)\n",
+            encoding="utf-8",
+        )
         res = checkpoint.run_executable_gate(
             paths,
             gate_name="behavior",
             actor="runner",
             session="impl-strict-01",
-            command_str=f"{sys.executable} -c 'import time; time.sleep(3)'",
+            command_str=f'{self._py} "{spawner_script.as_posix()}"',
             timeout_sec=1,
         )
         self.assertEqual(res["verdict"], "fail")
         self.assertEqual(res["exit_code"], 124)
+        time.sleep(1.2)
+        self.assertFalse((self.repo / "late_worker.txt").exists())
 
     def test_adversarial_rejects_missing_payload_and_unlabeled_claims(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "adv-missing")
@@ -256,9 +308,14 @@ class LoxihartOverhaulTests(unittest.TestCase):
                 },
             )
 
-    def test_explicit_delegation_attestation_and_receipt_tamper_detection(self) -> None:
+    def test_commit_bound_attestation_and_forged_receipt_rejection(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "attest-flow")
-        checkpoint.init_checkpoint(paths, self._strict_plan())
+        plan = self._strict_plan()
+        checkpoint.init_checkpoint(paths, plan)
+        (self.repo / "calc.py").write_text(
+            "def clamp(v, lo, hi):\n    assert lo <= hi\n    return max(lo, min(hi, v))\n",
+            encoding="utf-8",
+        )
         rev = checkpoint.snapshot_checkpoint(paths)["revision"]
         ev = self._write_ev("attest-flow", "proof.txt", "verified\n")
         checkpoint.record_gate_report(
@@ -319,15 +376,46 @@ class LoxihartOverhaulTests(unittest.TestCase):
             checkpoint.attest_checkpoint(paths)
 
         checkpoint.close_checkpoint(paths)
+
+        with self.assertRaises(checkpoint.PawlError):
+            checkpoint.attest_checkpoint(paths)
+
+        subprocess.run(["git", "add", "calc.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "feat: verified clamp assert"], cwd=self.repo, check=True)
+
         att = checkpoint.attest_checkpoint(paths)
         self.assertTrue(att["git_note"])
         r_path = Path(att["receipt_path"])
         verified = checkpoint.verify_receipt_file(self.repo, r_path, require_git_note=True)
         self.assertTrue(verified["valid"])
 
-        tampered = json.loads(r_path.read_text(encoding="utf-8"))
-        tampered["title"] = "Forged"
-        r_path.write_text(json.dumps(tampered), encoding="utf-8")
+        (self.repo / "calc.py").write_text("def clamp(v, lo, hi):\n    return 0\n", encoding="utf-8")
+        subprocess.run(["git", "add", "calc.py"], cwd=self.repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "sneaky untested commit"], cwd=self.repo, check=True)
+        with self.assertRaises(checkpoint.PawlError):
+            checkpoint.attest_checkpoint(paths)
+
+        head_sha = checkpoint.current_head_commit(self.repo)
+        forged_payload = {
+            "schema": 2,
+            "checkpoint": "forged-slice",
+            "title": plan["title"],
+            "plan": plan,
+            "revision": checkpoint.compute_commit_digest(self.repo, head_sha, plan),
+            "attempts": 1,
+            "chain_length": 7,
+            "chain_tip_sha256": "a" * 64,
+            "gates_passed": ["behavior", "review-a", "review-b", "approval"],
+            "attested_commit": head_sha,
+            "attested_at": "2026-12-10T00:00:00+00:00",
+        }
+        forged_payload["receipt_sha256"] = checkpoint.sha256_json(forged_payload)
+        forged_path = self.repo / ".ratchet" / "receipts" / "forged-slice.json"
+        forged_path.write_text(json.dumps(forged_payload), encoding="utf-8")
+        with self.assertRaises(checkpoint.PawlError):
+            checkpoint.verify_receipt_file(self.repo, forged_path)
+
+        shutil.rmtree(paths.cp_dir)
         with self.assertRaises(checkpoint.PawlError):
             checkpoint.verify_receipt_file(self.repo, r_path)
 
@@ -362,7 +450,12 @@ class LoxihartOverhaulTests(unittest.TestCase):
             checkpoint.resolve_paths(str(self.repo), "Bad_Uppercase")
 
         link_path = self.repo / "calc_link.py"
-        os.symlink("calc.py", link_path)
+        try:
+            os.symlink("calc.py", link_path)
+        except OSError:
+            if os.name == "nt":
+                return
+            raise
         digest1 = checkpoint.compute_workspace_digest(self.repo, self._strict_plan())
         link_path.unlink()
         os.symlink("test_calc.py", link_path)
@@ -378,6 +471,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             [sys.executable, "-B", str(cp_cli), "--project", str(self.repo), "--checkpoint", "cli-run", "init", "--plan", str(plan_file)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(p_init.returncode, 0)
 
@@ -385,6 +480,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             [sys.executable, "-B", str(cp_cli), "--project", str(self.repo), "--checkpoint", "cli-run", "check"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(p_chk_fail.returncode, 1)
 
@@ -392,6 +489,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             [sys.executable, "-B", str(cp_cli), "--project", str(self.repo), "--checkpoint", "BAD SLUG", "status"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         self.assertEqual(p_bad.returncode, 2)
 
@@ -426,7 +525,7 @@ class LoxihartOverhaulTests(unittest.TestCase):
                         "checkpoint": "mcp-e2e",
                         "actor": "mcp-bot",
                         "session": "impl-strict-01",
-                        "command": f"{sys.executable} -B -m unittest test_calc.py",
+                        "command": f"{self._py} -B -m unittest test_calc.py",
                     },
                 },
             },
@@ -447,7 +546,7 @@ class LoxihartOverhaulTests(unittest.TestCase):
         self.assertEqual(len(responses[1]["result"]["tools"]), 7)
         self.assertFalse(responses[4]["result"]["isError"])
 
-    def test_mcp_content_length_framing_and_error_codes(self) -> None:
+    def test_mcp_content_length_framing_batch_and_error_codes(self) -> None:
         ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")
         framed = f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii") + ping_bytes
         f_in = io.BufferedReader(io.BytesIO(framed))
@@ -459,6 +558,13 @@ class LoxihartOverhaulTests(unittest.TestCase):
         _, body = wire.split(b"\r\n\r\n", 1)
         self.assertEqual(json.loads(body.decode("utf-8"))["id"], 99)
 
+        batch_res = pawl_mcp.handle_rpc_message(
+            [{"jsonrpc": "2.0", "id": 10, "method": "ping"}, {"jsonrpc": "1.0", "id": 11, "method": "ping"}]
+        )
+        self.assertIsInstance(batch_res, list)
+        self.assertEqual(len(batch_res), 2)
+        self.assertEqual(batch_res[1]["error"]["code"], -32600)
+
         unk = pawl_mcp.handle_rpc_message({"jsonrpc": "2.0", "id": 7, "method": "unknown/method"})
         self.assertEqual(unk["error"]["code"], -32601)
 
@@ -467,17 +573,29 @@ class LoxihartOverhaulTests(unittest.TestCase):
         )
         self.assertTrue(bad_tool["result"]["isError"])
 
-        bad_in = io.BufferedReader(io.BytesIO(b"{not-valid-json\n"))
+        bad_in = io.BufferedReader(io.BytesIO(b"Content-Length: invalid\r\n\r\n{not-valid-json\n"))
         bad_out_raw = io.BytesIO()
         bad_out_buf = io.BufferedWriter(bad_out_raw)
         pawl_mcp.serve_stdio(bad_in, bad_out_buf)
-        err_resp = json.loads(bad_out_raw.getvalue().decode("utf-8").strip())
-        self.assertEqual(err_resp["error"]["code"], -32700)
+        self.assertIn(b"-32700", bad_out_raw.getvalue())
 
-    def test_repository_validator_passes_end_to_end(self) -> None:
-        val_script = REPO_ROOT / "scripts" / "validate.py"
-        proc = subprocess.run([sys.executable, "-B", str(val_script)], capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+    def test_repository_validator_ignores_binary_ratchet_artifacts(self) -> None:
+        local_ratchet_dir = REPO_ROOT / ".ratchet" / "checkpoints" / "local-ui" / "evidence"
+        local_ratchet_dir.mkdir(parents=True, exist_ok=True)
+        png_stub = local_ratchet_dir / "shot.png"
+        png_stub.write_bytes(b"\x89PNG\r\n\x1a\n\xff\xfe\xfd")
+        try:
+            val_script = REPO_ROOT / "scripts" / "validate.py"
+            proc = subprocess.run(
+                [sys.executable, "-B", str(val_script)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        finally:
+            shutil.rmtree(REPO_ROOT / ".ratchet", ignore_errors=True)
 
 
 if __name__ == "__main__":

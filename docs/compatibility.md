@@ -20,4 +20,4 @@ When multiple hosts share `.agents/skills/` (`codex`, `antigravity`, `kimi`), `s
 
 On hosts without isolated subagents, prepare standalone review packets (see [examples/review-packet.md](../examples/review-packet.md)) and run `review-a` and `review-b` in two separate terminal sessions or with a human reviewer.
 
-On hosts without browser capture tools, checkpoints with `"ui": true` stay `"blocked"` until baseline and candidate screenshots are placed into `evidence/`.
+On hosts without browser capture tools, checkpoints with `"ui": true` stay `"blocked"` until baseline and candidate screenshots are placed into `.ratchet/checkpoints/<slug>/evidence/`.

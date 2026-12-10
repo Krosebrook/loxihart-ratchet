@@ -10,5 +10,5 @@
   "ui_skip_reason": "Backend rate-limiter module only; zero rendered HTML, CSS, or CLI layout changes.",
   "implementer_session": "impl-session-01",
   "max_attempts": 3,
-  "require_adversarial_layers": false
+  "require_adversarial_layers": true
 }

@@ -25,30 +25,53 @@ AGENT_TARGETS: dict[str, str] = {
 
 
 class InstallError(RuntimeError):
-    """Raised when preflight collision checks or arguments fail."""
+    """Raised when preflight collision, symlink, or containment checks fail."""
+
+
+def _is_ignored_bytecode(name: str) -> bool:
+    return name.endswith((".pyc", ".pyo"))
 
 
 def trees_match(src: Path, dst: Path) -> bool:
-    if not dst.is_dir():
+    if not dst.is_dir() or dst.is_symlink():
         return False
     cmp_res = filecmp.dircmp(src, dst, ignore=["__pycache__", ".DS_Store"])
-    if cmp_res.left_only or cmp_res.right_only or cmp_res.funny_files:
+    left_only = [n for n in cmp_res.left_only if not _is_ignored_bytecode(n)]
+    right_only = [n for n in cmp_res.right_only if not _is_ignored_bytecode(n)]
+    if left_only or right_only or cmp_res.common_funny or cmp_res.funny_files:
         return False
     for name in cmp_res.common_files:
-        if not filecmp.cmp(src / name, dst / name, shallow=False):
+        if _is_ignored_bytecode(name):
+            continue
+        dst_item = dst / name
+        if dst_item.is_symlink() or not filecmp.cmp(src / name, dst_item, shallow=False):
             return False
     return all(trees_match(src / sub, dst / sub) for sub in cmp_res.common_dirs)
 
 
+def verify_contained_path(project_root: Path, rel_parts: tuple[str, ...]) -> Path:
+    """Reject symlinks and any path escaping project_root along relative segments."""
+    cursor = project_root
+    for part in rel_parts:
+        cursor = cursor / part
+        if cursor.is_symlink():
+            raise InstallError(f"Refusing to traverse symlink inside target project: {cursor}")
+    resolved = cursor.resolve()
+    if not resolved.is_relative_to(project_root):
+        raise InstallError(f"Target destination escapes project root ({project_root}): {resolved}")
+    return resolved
+
+
 def resolve_destinations(project_dir: Path, agents: list[str]) -> list[Path]:
+    project_root = project_dir.resolve()
     expanded = sorted(AGENT_TARGETS.keys()) if "all" in agents else agents
     seen: set[Path] = set()
     ordered: list[Path] = []
     for agent in expanded:
         if agent not in AGENT_TARGETS:
             raise InstallError(f"Unsupported agent target: {agent}")
-        rel = AGENT_TARGETS[agent]
-        dest = (project_dir / rel).resolve()
+        rel = Path(AGENT_TARGETS[agent])
+        dest = verify_contained_path(project_root, rel.parts)
         if dest not in seen:
             seen.add(dest)
             ordered.append(dest)
@@ -58,15 +81,20 @@ def resolve_destinations(project_dir: Path, agents: list[str]) -> list[Path]:
 def install_skills(project_dir: Path, agents: list[str], dry_run: bool = False, force: bool = False) -> list[str]:
     if not SKILLS_SOURCE.is_dir():
         raise InstallError(f"Canonical skills directory missing: {SKILLS_SOURCE}")
+    project_root = project_dir.resolve()
     skill_dirs = sorted(p for p in SKILLS_SOURCE.iterdir() if p.is_dir())
-    destinations = resolve_destinations(project_dir, agents)
+    destinations = resolve_destinations(project_root, agents)
 
     planned_copies: list[tuple[Path, Path]] = []
     logs: list[str] = []
 
     for base_dest in destinations:
+        rel_base = base_dest.relative_to(project_root)
         for skill_src in skill_dirs:
-            skill_dst = base_dest / skill_src.name
+            raw_dst = base_dest / skill_src.name
+            if raw_dst.is_symlink():
+                raise InstallError(f"Refusing to overwrite symlinked skill destination: {raw_dst}")
+            skill_dst = verify_contained_path(project_root, (*rel_base.parts, skill_src.name))
             if skill_dst.exists():
                 if trees_match(skill_src, skill_dst):
                     logs.append(f"up-to-date: {skill_dst}")
@@ -81,8 +109,13 @@ def install_skills(project_dir: Path, agents: list[str], dry_run: bool = False, 
         if dry_run:
             logs.append(f"would-install: {skill_dst}")
             continue
+        if skill_dst.is_symlink() or not skill_dst.resolve().is_relative_to(project_root):
+            raise InstallError(f"Destination failed containment check before write: {skill_dst}")
         if skill_dst.exists():
-            shutil.rmtree(skill_dst)
+            if skill_dst.is_dir():
+                shutil.rmtree(skill_dst)
+            else:
+                skill_dst.unlink()
         skill_dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copytree(
             skill_src,
@@ -121,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
         for line in lines:
             print(line)
         return 0
-    except InstallError as exc:
+    except (InstallError, OSError) as exc:
         print(f"install: {exc}", file=sys.stderr)
         return 1
 

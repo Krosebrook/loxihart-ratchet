@@ -12,11 +12,11 @@ Loxihart Ratchet locks high-risk refactors and multi-file migrations into small,
 
 ## What v1.0.0 ships
 
-- Hash-chained Pawl Ledger (`schema: 2`): Append-only `.ratchet/checkpoints/<id>/ledger.jsonl` linking `prev_sha256 -> event_sha256` across workspace trees, file modes, archived gate reports, and evidence files.
-- Executable `run-gate` verifier: Executes real test commands with timeout control, verifies zero working-tree mutation during test runs, scans dirty diffs for leaked secrets and optional em-dash/placeholder prose slop, and archives transcripts automatically.
+- Hash-chained Pawl Ledger (`schema: 2`): Append-only `.ratchet/checkpoints/<id>/ledger.jsonl` linking `prev_sha256 -> event_sha256` with full `state.json` replay across workspace trees, file modes, archived gate reports, and referenced evidence files.
+- Executable `run-gate` verifier: Executes real test commands in an isolated process group with timeout reaping, verifies zero working-tree mutation during test runs, scans dirty and untracked files for leaked secrets and optional em-dash/placeholder prose slop, and archives transcripts automatically.
 - Three-layer adversarial review contract: Enforces `[SOURCED]` vs. `[GENERATED]` claim provenance, concrete mechanical counterexamples, `!` contradiction checks, Agreement Streak steelman challenges at `3+` agreements, and anti-rubber-stamp checks across `review-a` and `review-b`.
 - Zero-dependency Python stdlib MCP server (`scripts/pawl_mcp.py`): Exposes `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, and `pawl_attest` over JSON-RPC 2.0 `stdio`.
-- Commit receipts (`attest` & `verify-receipt`): Emits signed `.ratchet/receipts/<slug>.json` bundles and `refs/notes/ratchet` Git notes verifiable in downstream CI pipelines.
+- Commit-bound receipts (`attest` & `verify-receipt`): Emits `.ratchet/receipts/<slug>.json` bundles bound to the committed Git tree digest, verified against the closed checkpoint ledger (or `RATCHET_RECEIPT_KEY` HMAC-SHA256 in stateless CI) and optional `refs/notes/ratchet` Git notes.
 
 ## Quick start
 

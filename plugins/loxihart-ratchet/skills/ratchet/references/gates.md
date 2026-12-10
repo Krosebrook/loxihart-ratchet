@@ -2,7 +2,7 @@
 
 Every checkpoint runs an ordered sequence of gates bound to a single workspace `revision` SHA-256 digest:
 
-1. `behavior` (mandatory; run automatically with `run-gate` or recorded via `record`)
+1. `behavior` (mandatory; prefer `run-gate` so command exit status, output logs, and hygiene checks are archived automatically, or `record` with captured runtime output files)
 2. `ui` (mandatory when `plan.ui` is `true`; omitted only when `plan.ui` is `false` with `ui_skip_reason`)
 3. `review-a` (mandatory, isolated session `!= implementer_session`, 3-layer adversarial contract enforced)
 4. `review-b` (mandatory, isolated session `!= implementer_session` and `!= review-a.session`, anti-rubber-stamp enforced)
@@ -18,7 +18,7 @@ python3 /abs/path/to/checkpoint.py --project /abs/path/to/repo --checkpoint limi
   --cmd "python3 -m unittest discover -s tests -v" --check-slop
 ```
 
-`run-gate` executes the command, verifies that no tracked or unignored files mutated during test execution, scans dirty files for high-confidence secrets (and em-dashes or bracket placeholders when `--check-slop` is set), writes command logs into `evidence/`, and appends the `pass` or `fail` event into `ledger.jsonl`.
+`run-gate` executes the command in an isolated process group, verifies that no tracked or unignored files mutated during test execution, scans dirty and untracked files for high-confidence secrets (and em-dashes or bracket placeholders when `--check-slop` is set), writes command logs into `evidence/`, and appends the `pass`, `fail`, or `blocked` event into `ledger.jsonl`.
 
 ## 3-layer adversarial review report (`review-a` and `review-b`)
 
@@ -54,4 +54,4 @@ When `agreement_streak` reaches `3` or higher, include `"streak_challenge"` (`>=
 
 ## Approval and commit attestation
 
-For `approval`, include `"authority": "human"` (or `"explicit-delegation"` naming the user's prior bounded instruction). Once closed, call `attest` to emit `.ratchet/receipts/<slug>.json` and attach a `refs/notes/ratchet` Git note verified in CI with `verify-receipt`.
+For `approval`, include `"authority": "human"` (or `"explicit-delegation"` naming the user's prior bounded instruction in `summary` and attached `evidence/`). After closing the checkpoint and committing the reviewed slice, call `attest` to emit `.ratchet/receipts/<slug>.json` (HMAC-signed when `RATCHET_RECEIPT_KEY` is set) and attach a `refs/notes/ratchet` Git note verified with `verify-receipt --require-git-note` (or `--require-hmac` in stateless CI).

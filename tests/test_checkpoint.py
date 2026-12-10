@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -16,10 +17,11 @@ import checkpoint  # noqa: E402
 
 class PawlLedgerCoreTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.repo = Path(self.tmp.name) / "sample-repo"
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.repo = (Path(self.tmp.name) / "sample-repo").resolve()
         self.repo.mkdir()
         subprocess.run(["git", "init", "-q"], cwd=self.repo, check=True)
+        subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=self.repo, check=True)
         subprocess.run(["git", "config", "user.email", "ci@loxihart.com"], cwd=self.repo, check=True)
         subprocess.run(["git", "config", "user.name", "Loxihart CI"], cwd=self.repo, check=True)
         (self.repo / ".gitignore").write_text(".ratchet/\n", encoding="utf-8")
@@ -50,6 +52,8 @@ class PawlLedgerCoreTests(unittest.TestCase):
             [sys.executable, "-B", str(cp_script), "--project", str(self.repo), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         )
         if proc.returncode in (0, 1) and proc.stdout.strip():
             return proc.returncode, json.loads(proc.stdout)
@@ -122,6 +126,16 @@ class PawlLedgerCoreTests(unittest.TestCase):
         st = checkpoint.status_checkpoint(paths)
         self.assertTrue(st["ready"])
         self.assertEqual(st["chain_length"], 7)
+
+        state_file = paths.cp_dir / "state.json"
+        orig_state_raw = state_file.read_text(encoding="utf-8")
+        forged_state = json.loads(orig_state_raw)
+        forged_state["attempts"] = 0
+        state_file.write_text(json.dumps(forged_state), encoding="utf-8")
+        st_state_tampered = checkpoint.status_checkpoint(paths)
+        self.assertFalse(st_state_tampered["ready"])
+        self.assertTrue(any("diverge from verified ledger.jsonl" in e for e in st_state_tampered["errors"]))
+        state_file.write_text(orig_state_raw, encoding="utf-8")
 
         ledger_file = paths.cp_dir / "ledger.jsonl"
         lines = ledger_file.read_text(encoding="utf-8").splitlines()
@@ -269,6 +283,33 @@ class PawlLedgerCoreTests(unittest.TestCase):
                 paths,
                 {"gate": "behavior", "revision": rev, "verdict": "pass", "actor": "a", "session": "impl-01", "summary": "ok", "findings": ["bug left open"], "artifacts": [ev]},
             )
+        checkpoint.record_gate_report(
+            paths,
+            {"gate": "behavior", "revision": rev, "verdict": "pass", "actor": "a", "session": "impl-01", "summary": "ok", "findings": [], "artifacts": [ev]},
+        )
+        checkpoint.record_gate_report(
+            paths,
+            {"gate": "review-a", "revision": rev, "verdict": "pass", "actor": "ra", "session": "rev-a", "summary": "ok a", "findings": [], "artifacts": [ev]},
+        )
+        checkpoint.record_gate_report(
+            paths,
+            {"gate": "review-b", "revision": rev, "verdict": "pass", "actor": "rb", "session": "rev-b", "summary": "ok b", "findings": [], "artifacts": [ev]},
+        )
+        with self.assertRaises(checkpoint.PawlError):
+            checkpoint.record_gate_report(
+                paths,
+                {
+                    "gate": "approval",
+                    "revision": rev,
+                    "verdict": "pass",
+                    "actor": "bot",
+                    "session": "impl-01",
+                    "authority": "self-approved",
+                    "summary": "invalid authority",
+                    "findings": [],
+                    "artifacts": [ev],
+                },
+            )
 
     def test_tracked_deletion_and_executable_bit_change_revision(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "mode-del")
@@ -276,9 +317,14 @@ class PawlLedgerCoreTests(unittest.TestCase):
         checkpoint.init_checkpoint(paths, plan)
         rev1 = checkpoint.snapshot_checkpoint(paths)["revision"]
         app_file = self.repo / "app.py"
-        app_file.chmod(0o755)
-        rev2 = checkpoint.compute_workspace_digest(self.repo, plan)
-        self.assertNotEqual(rev1, rev2)
+        if os.name != "nt":
+            app_file.chmod(0o755)
+            rev2 = checkpoint.compute_workspace_digest(self.repo, plan)
+            self.assertNotEqual(rev1, rev2)
+        else:
+            app_file.write_text("def add(a, b):\n    return int(a + b)\n", encoding="utf-8")
+            rev2 = checkpoint.compute_workspace_digest(self.repo, plan)
+            self.assertNotEqual(rev1, rev2)
         app_file.unlink()
         rev3 = checkpoint.compute_workspace_digest(self.repo, plan)
         self.assertNotEqual(rev2, rev3)

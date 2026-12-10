@@ -13,15 +13,16 @@ Challenge a candidate checkpoint from a fresh session isolated from `implementer
 
 ## Review protocol
 
-- Audit the exact `git diff`, `plan.json`, surrounding callers, and `.ratchet/checkpoints/<id>/evidence/` files without editing repository source files.
+- Audit `git status --short --untracked-files=all`, `git diff HEAD` (plus untracked files), `plan.json`, surrounding callers, and `.ratchet/checkpoints/<id>/evidence/` files without editing repository source files.
 - Never inspect the sibling reviewer's verdict before submitting your own report.
 - Target concrete failure modes: auth or tenant-isolation leaks, race conditions, swallowed errors, injection sinks, stale caches, broken public signatures, and acceptance checks lacking actual runtime artifacts.
+- Save your review notes under `.ratchet/checkpoints/<id>/evidence/<gate>.md` and return a JSON gate report with `gate` (`review-a` or `review-b`), `revision`, `actor`, `session`, `verdict`, `summary`, `findings`, `artifacts`, and `adversarial`. If the host cannot create isolated sessions, supply the review packet for an external reviewer and leave the gate pending.
 
 ## Required 3-layer adversarial payload on passing reviews
 
-When `"require_adversarial_layers": true` (default in v1.0.0), every passing `review-a` and `review-b` report must include an `"adversarial"` object validated by `checkpoint.py`:
+When `"require_adversarial_layers": true` (default in v1.0.0), `checkpoint.py` enforces structural schema rules on the `"adversarial"` object while the reviewer supplies substantive technical content:
 
 1. `claims`: Non-empty array where every assertion begins with `[SOURCED] ` (citing an exact file, line, or test log) or `[GENERATED] ` (marking reviewer inference).
 2. `counterexamples`: Non-empty array naming concrete mechanical conditions or thresholds (`>= 15` characters each) where the implementation would break or an alternative approach wins.
 3. `contradictions`: Non-empty array where every line begins with `! ` documenting tensions against repository invariants (or `! None found after checking <specific files>`).
-4. `agreement_streak`: Non-negative integer count of consecutive agreements in the review session. At `3` or higher, `streak_challenge` (`>= 20` characters) is mandatory and must state the strongest steelman case against merging.
+4. `agreement_streak`: Reviewer-reported non-negative integer count of consecutive agreements in the review session. When reported at `3` or higher, `checkpoint.py` requires `streak_challenge` (`>= 20` characters) stating the strongest steelman case against merging.

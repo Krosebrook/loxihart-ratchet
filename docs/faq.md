@@ -6,10 +6,10 @@ Shopify Engineering published an article in September 2026 describing their inte
 
 Loxihart Ratchet `v1.0.0` replaces that flat helper and generic skill prose with the **Pawl Ledger architecture**:
 
-- Append-only SHA-256 hash-chained `ledger.jsonl` (`schema: 2`) that detects manual edits to `state.json`, archived reports, or evidence files.
-- Executable `run-gate` command runner with built-in secret-leak and prose-slop diff scanning instead of honor-system JSON claims alone.
+- Append-only SHA-256 hash-chained `ledger.jsonl` (`schema: 2`) with `state.json` replay verification across archived gate reports and referenced evidence files.
+- Executable `run-gate` command runner with process-tree timeout cleanup and built-in secret-leak plus prose-slop diff scanning instead of honor-system JSON claims alone.
 - Enforced 3-layer adversarial review contract (`[SOURCED]`/`[GENERATED]` claims, mechanical counterexamples, `!` contradictions, Agreement Streak challenge, and cross-reviewer anti-rubber-stamp checks).
-- Native zero-dependency Python stdlib MCP server (`pawl_mcp.py`) and `refs/notes/ratchet` Git commit attestation (`attest` / `verify-receipt`).
+- Native zero-dependency Python stdlib MCP server (`pawl_mcp.py`) and commit-tree-bound Git attestation (`attest` / `verify-receipt`).
 
 Neither project contains Shopify source code or internal prompts, and neither is affiliated with Shopify.
 
@@ -19,11 +19,11 @@ Neither project contains Shopify source code or internal prompts, and neither is
 
 ## Why use a SHA-256 hash chain (`ledger.jsonl`) for local files?
 
-In flat JSON trackers, an over-eager coding agent that hits a failing gate often overwrites `state.json` directly to mark `"closed": true` or edits a saved report after changing a source file. In Pawl Ledger v1.0.0, every transition hashes the previous event's SHA-256, the canonical payload, and the full Git working-tree digest. Modifying a single byte in source code, `plan.json`, `evidence/`, `reports/`, `state.json`, or `ledger.jsonl` breaks verification deterministically on `check` and `close`.
+In flat JSON trackers, an over-eager coding agent that hits a failing gate often overwrites `state.json` directly to mark `"closed": true` or edits a saved report after changing a source file. In Pawl Ledger v1.0.0, every transition hashes the previous event's SHA-256, replays decision fields against `state.json`, and checks the Git working-tree digest. Modifying source code, `plan.json`, active `reports/` or referenced `evidence/` files, `state.json` decision fields, or `ledger.jsonl` breaks verification deterministically on `check` and `close`.
 
 ## Is the local ledger a security boundary against a malicious user with root shell access?
 
-No. Any tool running locally under your own OS user account can be bypassed if someone deletes `.ratchet/` altogether and replays a brand-new chain. The Pawl Ledger stops **agent drift, context-window self-review, stale test claims, and accidental tampering**. Pair it with GitHub branch protection, required CI checks (`.github/workflows/validate.yml`), and `verify-receipt` in pull requests when you need remote enforcement.
+No. Any tool running locally under your own OS user account can be bypassed if someone deletes `.ratchet/` altogether and replays a brand-new chain. The Pawl Ledger stops **agent drift, context-window self-review, stale test claims, and accidental tampering**. Pair it with GitHub branch protection, required CI checks (`.github/workflows/validate.yml`), and `verify-receipt --require-hmac` in pull requests when you need remote enforcement.
 
 ## When should I skip Ratchet and just make a normal commit?
 
@@ -39,4 +39,4 @@ Never let one session pretend to be two reviewers. Instead, have your active age
 
 ## How do I handle monorepos or Git submodules?
 
-`checkpoint.py` requires `--project` to match `git rev-parse --show-toplevel` so `git ls-files` fingerprints the entire repository accurately. If your repository contains Git submodules, run separate checkpoints inside the submodule's own Git root and the parent repository root rather than mixing submodule directory pointers into a single fingerprint.
+`checkpoint.py` requires `--project` to match `git rev-parse --show-toplevel`. Monorepos without submodules work out of the box from the top-level Git root. Tracked Git submodule directories are rejected during workspace fingerprinting, so in repositories that contain submodules run checkpoints inside each submodule's own Git root rather than at the parent repository root.

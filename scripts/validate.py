@@ -29,6 +29,43 @@ REQUIRED_DOCS = (
     "docs/compatibility.md",
     "docs/sources.md",
 )
+EXCLUDED_SCAN_DIRS = {
+    ".git",
+    "__pycache__",
+    ".ratchet",
+    ".venv",
+    "venv",
+    ".env",
+    "node_modules",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".tox",
+    "build",
+    "dist",
+}
+BINARY_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".pdf",
+    ".zip",
+    ".gz",
+    ".tar",
+    ".whl",
+    ".pyc",
+    ".pyo",
+    ".pyd",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".exe",
+    ".woff",
+    ".woff2",
+}
 FORBIDDEN_BRAND_TOKENS = ("Abstrekkt", "#EC4899", "EC4899", "Spanish editorial")
 MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 ACTION_USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^#\s]+)", re.MULTILINE)
@@ -39,7 +76,7 @@ def fail(msg: str) -> None:
     raise ValueError(msg)
 
 
-def parse_frontmatter(md_path: Path) -> dict:
+def parse_frontmatter(md_path: Path) -> tuple[dict, str]:
     raw = md_path.read_text(encoding="utf-8")
     if not raw.startswith("---\n"):
         fail(f"{md_path}: missing YAML frontmatter block")
@@ -49,7 +86,8 @@ def parse_frontmatter(md_path: Path) -> dict:
     data = yaml.safe_load(raw[4:end])
     if not isinstance(data, dict):
         fail(f"{md_path}: frontmatter must parse to a YAML mapping")
-    return data
+    body = raw[end + 5 :]
+    return data, body
 
 
 def check_local_links(md_path: Path) -> None:
@@ -87,8 +125,19 @@ def validate_repo() -> str:
     version = claude_manifest.get("version")
     if not version or codex_manifest.get("version") != version:
         fail("Plugin version mismatch between .claude-plugin/plugin.json and .codex-plugin/plugin.json")
+    for manifest_label, manifest in (("claude", claude_manifest), ("codex", codex_manifest)):
+        if manifest.get("name") != PLUGIN_ROOT.name or manifest.get("license") != "MIT":
+            fail(f"Plugin identity or MIT license mismatch in {manifest_label} manifest")
     if marketplace.get("name") != "loxihart-ratchet":
         fail("Marketplace name must remain 'loxihart-ratchet'")
+    mp_plugins = marketplace.get("plugins")
+    if not isinstance(mp_plugins, list) or not mp_plugins:
+        fail("Marketplace plugins list must be non-empty")
+    for entry in mp_plugins:
+        source_rel = (entry or {}).get("source", "")
+        source_dir = (REPO_ROOT / source_rel).resolve()
+        if not source_dir.is_relative_to(REPO_ROOT) or not (source_dir / ".claude-plugin" / "plugin.json").is_file():
+            fail(f"Marketplace plugin source missing .claude-plugin/plugin.json: {source_rel}")
 
     found_skills = {p.name for p in SKILLS_ROOT.iterdir() if p.is_dir()}
     if found_skills != EXPECTED_SKILLS:
@@ -102,12 +151,18 @@ def validate_repo() -> str:
 
     for skill_name in sorted(EXPECTED_SKILLS):
         sdir = SKILLS_ROOT / skill_name
-        fm = parse_frontmatter(sdir / "SKILL.md")
+        skill_md = sdir / "SKILL.md"
+        fm, body = parse_frontmatter(skill_md)
         if fm.get("name") != skill_name:
-            fail(f"{sdir / 'SKILL.md'}: frontmatter name '{fm.get('name')}' != '{skill_name}'")
+            fail(f"{skill_md}: frontmatter name '{fm.get('name')}' != '{skill_name}'")
+        desc = fm.get("description")
+        if not isinstance(desc, str) or not (10 <= len(desc.strip()) <= 1024):
+            fail(f"{skill_md}: invalid or missing frontmatter description")
+        if not body.strip() or len(skill_md.read_text(encoding="utf-8").splitlines()) > 500:
+            fail(f"{skill_md}: empty or oversized (>500 lines) instruction body")
         meta = fm.get("metadata") or {}
         if str(meta.get("version")) != version:
-            fail(f"{sdir / 'SKILL.md'}: metadata.version '{meta.get('version')}' != '{version}'")
+            fail(f"{skill_md}: metadata.version '{meta.get('version')}' != '{version}'")
         if (sdir / "LICENSE").read_text(encoding="utf-8") != root_license:
             fail(f"{sdir / 'LICENSE'}: differs from root LICENSE")
         openai_cfg = yaml.safe_load((sdir / "agents" / "openai.yaml").read_text(encoding="utf-8"))
@@ -124,19 +179,36 @@ def validate_repo() -> str:
                 fail(f"{wf_path}: GitHub Action must be pinned to a 40-char commit SHA, got {action_ref}")
 
     for path in sorted(REPO_ROOT.rglob("*")):
-        if ".git" in path.parts or "__pycache__" in path.parts or path.is_dir():
+        rel_parts = path.relative_to(REPO_ROOT).parts
+        if any(part in EXCLUDED_SCAN_DIRS for part in rel_parts) or path.is_dir():
             continue
-        if path.name == "validate.py":
+        if path.name == "validate.py" or path.suffix.lower() in BINARY_EXTENSIONS:
             continue
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            if path.suffix.lower() in {".md", ".py", ".json", ".yaml", ".yml", ".txt"} or path.name == "LICENSE":
+                fail(f"{path}: expected valid UTF-8 text in repository source file")
+            continue
         for forbidden in FORBIDDEN_BRAND_TOKENS:
             if forbidden in text:
                 fail(f"{path}: contains forbidden cross-brand or legacy token '{forbidden}'")
+        if path.suffix.lower() == ".json":
+            try:
+                json.loads(text)
+            except json.JSONDecodeError as exc:
+                fail(f"{path}: malformed JSON ({exc})")
         if path.suffix.lower() == ".md":
             check_local_links(path)
 
     mcp_launcher = REPO_ROOT / "scripts" / "pawl_mcp.py"
-    proc = subprocess.run([sys.executable, "-B", str(mcp_launcher), "--self-test"], capture_output=True, text=True)
+    proc = subprocess.run(
+        [sys.executable, "-B", str(mcp_launcher), "--self-test"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
     if proc.returncode != 0:
         fail(f"MCP server self-test failed: {proc.stderr or proc.stdout}")
 
