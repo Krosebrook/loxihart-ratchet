@@ -1,5 +1,20 @@
 # Loxihart Ratchet
 
+## Choose your interface
+
+| Interface | Where you work | First step |
+| --- | --- | --- |
+| [GUI guide](access/GUI.md) | Web browser, desktop app, mobile app or IDE panel | Draft a checkpoint or review existing evidence. |
+| [CLI guide](access/CLI.md) | Local terminal, IDE terminal or remote shell | Run checks where the Git working tree is available. |
+
+The ledger requires Git and Python 3.10+ in the execution environment. A planning conversation cannot provide a passing test receipt. The stdio MCP server is a separate integration.
+
+## First use
+
+Preferences do not change required evidence, review independence or sign-off. A text-only import cannot execute ledger checks. Keep the runtime and its dependencies for actual verification.
+
+Try “Set this up for my workflow” with a specific task. Answer only what matters, say “skip” for a generic draft, or “reset setup” to start over. Answers stay in the task instructions. Host chat retention still applies. No automatic account sync or profile storage.
+
 **Pawl Ledger checkpoint governance, executable gates, and stdio MCP tooling for AI coding agents.**
 
 Loxihart Ratchet locks high-risk refactors and multi-file migrations into small, verifiable slices. Progress advances to the next slice only when the active checkpoint seats against a SHA-256 hash-chained Pawl Ledger: executable runtime evidence, visual parity when screens change, two isolated 3-layer adversarial reviews, and explicit engineer sign-off.
@@ -18,7 +33,7 @@ Loxihart Ratchet locks high-risk refactors and multi-file migrations into small,
 - Zero-dependency Python stdlib MCP server (`scripts/pawl_mcp.py`): Exposes `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, and `pawl_attest` over JSON-RPC 2.0 `stdio`.
 - Commit-bound receipts (`attest` & `verify-receipt`): Emits `.ratchet/receipts/<slug>.json` bundles bound to the committed Git tree digest, verified against the closed checkpoint ledger (or `RATCHET_RECEIPT_KEY` HMAC-SHA256 in stateless CI) and optional `refs/notes/ratchet` Git notes.
 
-## Quick start
+## Quick start in a terminal (CLI)
 
 Requirements: Python 3.10+ and Git. Zero third-party Python packages or API keys are required at runtime.
 
