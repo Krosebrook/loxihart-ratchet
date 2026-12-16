@@ -1,5 +1,7 @@
 # Loxihart Ratchet
 
+> **Developers only:** This repository is a Git and Python verification harness for AI coding agents. If you do not write code and are looking for everyday Claude or Claude Duet starter skills, skip this repo and start at the [Claude Duet 7-Day Starter Runbook](https://krosebrook.github.io/duet.html).
+
 ## Choose your interface
 
 | Interface | Where you work | First step |
