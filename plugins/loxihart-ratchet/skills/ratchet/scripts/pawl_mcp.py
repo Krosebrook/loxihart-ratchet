@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Loxihart Ratchet Stdio Model Context Protocol (MCP) Server (v1.0.0).
+"""Loxihart Ratchet Stdio Model Context Protocol (MCP) Server (v1.1.0).
 
 Pure Python 3.10+ standard-library JSON-RPC 2.0 MCP server exposing the Pawl
-Ledger state machine to Claude Code, Gemini CLI, Codex, and Conductor agents.
+Ledger state machine and isolated Scalar Optimizer (`ratchet-optimize`) to
+Claude Code, Claude Desktop/Cowork, Gemini CLI, Codex, and Conductor agents.
 Supports both newline-delimited JSON-RPC (MCP 2024-11-05 / 2025-06-18 stdio)
 and Content-Length header framing, including JSON-RPC 2.0 envelope validation
 and batch dispatch.
@@ -17,13 +18,16 @@ import sys
 from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
+OPTIMIZE_DIR = SCRIPT_DIR.parent.parent / "ratchet-optimize" / "scripts"
+for _p in (SCRIPT_DIR, OPTIMIZE_DIR):
+    if _p.is_dir() and str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 import checkpoint  # noqa: E402
+import optimize  # noqa: E402
 
 SERVER_NAME = "loxihart-ratchet-pawl"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2024-11-05", "2025-03-26", "2025-06-18")
 
@@ -122,10 +126,82 @@ TOOLS_CATALOG: list[dict[str, Any]] = [
             "required": ["project", "checkpoint"],
         },
     },
+    {
+        "name": "pawl_optimize_init",
+        "description": "Initialize an isolated autoresearch scalar optimization worktree, lock eval.py SHA-256, and record Baseline Run 0.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "Absolute path to Git repository root."},
+                "slug": {"type": "string", "description": "Lowercase kebab-case experiment slug."},
+                "goal": {"type": "string", "description": "Measurable scalar objective."},
+                "target": {"type": "string", "default": "target.*", "description": "Allowed mutable file glob."},
+                "eval_file": {"type": "string", "default": "eval.py"},
+                "eval_cmd": {"type": "string"},
+                "direction": {"type": "string", "enum": ["higher", "lower"], "default": "higher"},
+                "rounds": {"type": "integer", "default": 50},
+                "noise_floor": {"type": "number", "default": 1e-6},
+                "seeds": {"type": "integer", "default": 1},
+                "timeout_sec": {"type": "integer", "default": 60},
+            },
+            "required": ["project", "slug", "goal"],
+        },
+    },
+    {
+        "name": "pawl_optimize_step",
+        "description": "Commit one candidate edit in an autoresearch worktree, verify eval.py SHA-256 and target scope, evaluate metric, and keep or auto-revert.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_dir": {"type": "string", "description": "Path to active autoresearch worktree."},
+                "hypothesis": {"type": "string", "description": "Falsifiable single-edit hypothesis tested."},
+            },
+            "required": ["work_dir", "hypothesis"],
+        },
+    },
+    {
+        "name": "pawl_optimize_handoff",
+        "description": "Emit a 15-line cache-warm HANDOFF.md packet, run optional unseen heldout verification, and emit pawl-plan.json for Pawl Ledger closeout.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "work_dir": {"type": "string"},
+                "heldout_cmd": {"type": "string"},
+                "emit_pawl_plan": {"type": "boolean", "default": True},
+            },
+            "required": ["work_dir"],
+        },
+    },
 ]
 
 
 def execute_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name == "pawl_optimize_init":
+        return optimize.init_optimization(
+            project_arg=arguments["project"],
+            slug=arguments["slug"],
+            goal=arguments["goal"],
+            target_glob=arguments.get("target", "target.*"),
+            eval_file=arguments.get("eval_file", "eval.py"),
+            eval_cmd=arguments.get("eval_cmd"),
+            direction=arguments.get("direction", "higher"),
+            rounds_cap=int(arguments.get("rounds", 50)),
+            noise_floor=float(arguments.get("noise_floor", 1e-6)),
+            seeds=int(arguments.get("seeds", 1)),
+            timeout_sec=int(arguments.get("timeout_sec", 60)),
+        )
+    if name == "pawl_optimize_step":
+        return optimize.step_optimization(
+            work_dir_arg=arguments["work_dir"],
+            hypothesis=arguments["hypothesis"],
+        )
+    if name == "pawl_optimize_handoff":
+        return optimize.handoff_optimization(
+            work_dir_arg=arguments["work_dir"],
+            heldout_cmd=arguments.get("heldout_cmd"),
+            emit_pawl_plan=bool(arguments.get("emit_pawl_plan", True)),
+        )
+
     paths = checkpoint.resolve_paths(arguments["project"], arguments["checkpoint"])
     if name == "pawl_init":
         return checkpoint.init_checkpoint(paths, arguments["plan"])
@@ -286,7 +362,7 @@ def run_self_test() -> int:
     fallback_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})
     assert isinstance(fallback_resp, dict) and fallback_resp["result"]["protocolVersion"] == DEFAULT_PROTOCOL_VERSION
     list_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-    assert isinstance(list_resp, dict) and len(list_resp["result"]["tools"]) == 7
+    assert isinstance(list_resp, dict) and len(list_resp["result"]["tools"]) == 10
     print(f"MCP self-test passed: {SERVER_NAME} v{SERVER_VERSION} ({len(TOOLS_CATALOG)} tools).")
     return 0
 
