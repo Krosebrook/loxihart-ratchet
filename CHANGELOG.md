@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0 (unreleased)
+
+- Added the `ratchet-optimize` skill: bounded scalar-metric optimization loops in an isolated `.ratchet/worktrees/<slug>` worktree with a SHA-256-locked evaluator, target-scope enforcement, noise floors, and a `pawl-plan.json` handoff into a Pawl Ledger checkpoint.
+- MCP server exposes three more tools (`pawl_optimize_init`, `pawl_optimize_step`, `pawl_optimize_handoff`); they are omitted when `ratchet-optimize` is not installed beside `ratchet`.
+- Scope enforcement counts both sides of a rename, and `init` refuses a target glob that also matches the evaluator.
+
 ## 1.0.0 (2026-12-10)
 
 Full Loxihart Pawl Ledger v1.0.0 architecture overhaul:

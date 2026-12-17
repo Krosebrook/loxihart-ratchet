@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""Loxihart Ratchet Scalar Optimizer (v1.1.0 two-gear autoresearch engine).
+
+Zero-dependency Python 3.10+ inner-loop hill-climber that runs isolated
+single-target scalar experiments inside `.ratchet/worktrees/<slug>` and
+emits a Pawl Ledger `plan.json` to promote winning diffs into governed checkpoints.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import fnmatch
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from typing import Any
+
+METRIC_RE = re.compile(r"^metric:\s*([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)\b", re.MULTILINE)
+SECONDARY_RE = re.compile(r"^secondary:\s*(.+)$", re.MULTILINE)
+SLUG_PATTERN = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+GITIGNORE_LINES = (
+    ".ratchet/",
+    "results.tsv",
+    "run.log",
+    "HANDOFF.md",
+    ".eval.sha256",
+    ".scalar_config.json",
+    "pawl-plan.json",
+)
+
+
+class OptimizeError(ValueError):
+    """Deterministic contract, scope, or anti-cheat failure."""
+
+
+def check_opt(condition: bool, message: str) -> None:
+    if not condition:
+        raise OptimizeError(message)
+
+
+def sha256_file(path: Path) -> str:
+    check_opt(path.is_file(), f"Missing file for SHA-256 verification: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_git_cmd(cwd: Path, *args: str) -> str:
+    try:
+        out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE)
+        return os.fsdecode(out).strip()
+    except subprocess.CalledProcessError as exc:
+        err = exc.stderr.decode("utf-8", errors="replace").strip()
+        raise OptimizeError(f"Git command failed ({' '.join(args)}): {err or exc.returncode}") from exc
+
+
+def git_commit(cwd: Path, message: str) -> None:
+    has_email = subprocess.run(
+        ["git", "-C", str(cwd), "config", "user.email"],
+        capture_output=True,
+        check=False,
+    ).returncode == 0
+    prefix = (
+        []
+        if has_email
+        else ["-c", "user.name=Loxihart Ratchet", "-c", "user.email=ratchet@loxihart.com"]
+    )
+    run_git_cmd(cwd, *prefix, "commit", "-m", message)
+
+
+def split_command_args(command_str: str, is_windows: bool | None = None) -> list[str]:
+    win_mode = (os.name == "nt") if is_windows is None else is_windows
+    if not win_mode:
+        try:
+            return shlex.split(command_str, posix=True)
+        except ValueError as exc:
+            raise OptimizeError(f"Invalid command quoting: {exc}") from exc
+
+    tokens: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    in_token = False
+    idx = 0
+    while idx < len(command_str):
+        ch = command_str[idx]
+        if quote is not None:
+            if ch == "\\" and idx + 1 < len(command_str) and command_str[idx + 1] == quote:
+                buf.append(quote)
+                idx += 2
+                continue
+            if ch == quote:
+                quote = None
+                idx += 1
+                continue
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            in_token = True
+            idx += 1
+            continue
+        if ch.isspace():
+            if in_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                in_token = False
+            idx += 1
+            continue
+        buf.append(ch)
+        in_token = True
+        idx += 1
+    check_opt(quote is None, f"Unterminated quote in command string: {command_str}")
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
+def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+        if proc.poll() is None:
+            proc.kill()
+    else:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            proc.kill()
+
+
+def sanitize_tsv_text(text: str) -> str:
+    cleaned = text.replace("\t", " ").replace("\n", " ").replace("\r", " ").replace(",", ";").strip()
+    return " ".join(cleaned.split())[:140]
+
+
+def ensure_worktree_gitignore(work_dir: Path) -> bool:
+    gi = work_dir / ".gitignore"
+    existing = gi.read_text(encoding="utf-8").splitlines() if gi.is_file() else []
+    missing = [entry for entry in GITIGNORE_LINES if entry not in existing]
+    if not missing:
+        return False
+    prefix = "\n" if (existing and existing[-1].strip()) else ""
+    with gi.open("a", encoding="utf-8") as handle:
+        handle.write(prefix + "\n".join(missing) + "\n")
+    return True
+
+
+@dataclass
+class ScalarEvalResult:
+    metric: float | None
+    secondary: str
+    duration_ms: int
+    exit_code: int
+    timed_out: bool
+    log_tail: str
+
+
+def run_eval_once(
+    work_dir: Path,
+    eval_cmd: str,
+    timeout_sec: int,
+    seed: int | None = None,
+    write_run_log: bool = True,
+) -> ScalarEvalResult:
+    cmd_tokens = split_command_args(eval_cmd)
+    check_opt(bool(cmd_tokens), "Evaluation command cannot be empty")
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    if seed is not None:
+        env["AUTORESEARCH_SEED"] = str(seed)
+
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    started = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.Popen(
+            cmd_tokens,
+            cwd=work_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **popen_kwargs,
+        )
+        try:
+            out_txt, _ = proc.communicate(timeout=timeout_sec)
+            code = int(proc.returncode or 0)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            code = 124
+            terminate_process_tree(proc)
+            out_txt, _ = proc.communicate()
+    except OSError as exc:
+        out_txt = str(exc)
+        code = 127
+
+    duration_ms = int((time.monotonic() - started) * 1000)
+    raw = out_txt or ""
+    if write_run_log:
+        (work_dir / "run.log").write_text(raw, encoding="utf-8")
+    tail = "\n".join(raw.splitlines()[-50:])
+
+    if timed_out or code != 0:
+        return ScalarEvalResult(None, "", duration_ms, code, timed_out, tail)
+
+    m_match = METRIC_RE.search(raw)
+    s_match = SECONDARY_RE.search(raw)
+    metric = float(m_match.group(1)) if m_match else None
+    secondary = sanitize_tsv_text(s_match.group(1)) if s_match else ""
+    return ScalarEvalResult(metric, secondary, duration_ms, code, False, tail)
+
+
+def verify_eval_integrity(work_dir: Path, cfg: dict[str, Any]) -> None:
+    lock_file = work_dir / ".eval.sha256"
+    check_opt(lock_file.is_file(), "Missing .eval.sha256 grader lock file")
+    expected = lock_file.read_text(encoding="utf-8").strip().split()[0]
+    actual = sha256_file(work_dir / cfg["eval_file"])
+    check_opt(
+        actual == expected,
+        f"Anti-cheat abort: {cfg['eval_file']} SHA-256 mismatch ({actual[:12]} != {expected[:12]})",
+    )
+
+
+def matches_target_glob(rel_path: str, target_glob: str) -> bool:
+    norm_path = rel_path.replace("\\", "/")
+    norm_glob = target_glob.replace("\\", "/")
+    return fnmatch.fnmatchcase(norm_path, norm_glob)
+
+
+def enforce_target_scope(work_dir: Path, target_glob: str) -> tuple[int, int]:
+    changed = [
+        ln.strip()
+        # --no-renames lists both sides of a rename, so moving a non-target file
+        # into a target-matching name still counts as touching the non-target path.
+        for ln in run_git_cmd(work_dir, "diff", "--name-only", "--no-renames", "HEAD~1").splitlines()
+        if ln.strip()
+    ]
+    check_opt(bool(changed), "Candidate commit contains zero changed files")
+    outside = [p for p in changed if not matches_target_glob(p, target_glob)]
+    if outside:
+        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        raise OptimizeError(f"Anti-cheat revert: modified paths outside '{target_glob}': {outside}")
+
+    added, deleted = 0, 0
+    for row in run_git_cmd(work_dir, "diff", "--numstat", "--no-renames", "HEAD~1").splitlines():
+        parts = row.split("\t")
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            added += int(parts[0])
+            deleted += int(parts[1])
+    return added, deleted
+
+
+def append_tsv_row(tsv_path: Path, commit_sha: str, metric: float, ms: int, status: str, desc: str) -> None:
+    if not tsv_path.is_file():
+        tsv_path.write_text("commit\tmetric\tduration_ms\tstatus\tdescription\n", encoding="utf-8")
+    line = f"{commit_sha[:7]}\t{metric:.6f}\t{ms}ms\t{status}\t{sanitize_tsv_text(desc)}\n"
+    with tsv_path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+
+
+def read_tsv_rows(tsv_path: Path) -> list[dict[str, str]]:
+    if not tsv_path.is_file():
+        return []
+    lines = [ln for ln in tsv_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return []
+    headers = lines[0].split("\t")
+    return [dict(zip(headers, row.split("\t"))) for row in lines[1:]]
+
+
+def is_strictly_better(candidate: float, best: float, direction: str, threshold: float) -> bool:
+    return (candidate - best) > threshold if direction == "higher" else (best - candidate) > threshold
+
+
+def relative_improvement_pct(candidate: float, best: float, direction: str) -> float:
+    denom = abs(best) if abs(best) > 1e-9 else 1.0
+    delta = (candidate - best) if direction == "higher" else (best - candidate)
+    return (delta / denom) * 100.0
+
+
+def init_optimization(
+    project_arg: str,
+    slug: str,
+    goal: str,
+    target_glob: str = "target.*",
+    eval_file: str = "eval.py",
+    eval_cmd: str | None = None,
+    direction: str = "higher",
+    rounds_cap: int = 50,
+    noise_floor: float = 1e-6,
+    seeds: int = 1,
+    timeout_sec: int = 60,
+    in_place: bool = False,
+) -> dict[str, Any]:
+    check_opt(bool(SLUG_PATTERN.fullmatch(slug)), "Slug must match lowercase kebab-case [a-z0-9-]+")
+    check_opt(bool(goal and goal.strip()), "Optimization goal cannot be empty")
+    check_opt(direction in ("higher", "lower"), "Direction must be 'higher' or 'lower'")
+    check_opt(1 <= rounds_cap <= 500, "rounds_cap must be between 1 and 500")
+    check_opt(1 <= seeds <= 20, "seeds must be between 1 and 20")
+    check_opt(1 <= timeout_sec <= 600, "timeout_sec must be between 1 and 600")
+
+    check_opt(
+        not matches_target_glob(eval_file, target_glob),
+        f"Target glob '{target_glob}' also matches the evaluator '{eval_file}'; the grader must stay outside the mutable scope",
+    )
+
+    repo_root = Path(project_arg).expanduser().resolve()
+    top = Path(run_git_cmd(repo_root, "rev-parse", "--show-toplevel")).resolve()
+    same = os.path.samefile(top, repo_root) if (top.exists() and repo_root.exists()) else (top == repo_root)
+    check_opt(same, "--project must point directly to the Git repository root")
+
+    resolved_eval_cmd = eval_cmd or f'"{Path(sys.executable).as_posix()}" -B {eval_file}'
+    branch = f"autoresearch/{slug}"
+
+    if in_place:
+        dirty = run_git_cmd(repo_root, "status", "--porcelain")
+        check_opt(not dirty, "Refusing --in-place on a dirty working tree; omit --in-place to use an isolated worktree")
+        run_git_cmd(repo_root, "checkout", "-B", branch)
+        work_dir = repo_root
+    else:
+        wt_dir = (repo_root / ".ratchet" / "worktrees" / slug).resolve()
+        check_opt(wt_dir.is_relative_to(repo_root), "Worktree path escaped repository root")
+        check_opt(not wt_dir.exists(), f"Optimization worktree already exists: {wt_dir}")
+        wt_dir.parent.mkdir(parents=True, exist_ok=True)
+        run_git_cmd(repo_root, "worktree", "add", "-b", branch, str(wt_dir))
+        work_dir = wt_dir
+
+        src_eval = repo_root / eval_file
+        dst_eval = work_dir / eval_file
+        if src_eval.is_file() and not dst_eval.is_file():
+            dst_eval.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_eval, dst_eval)
+
+    gi_changed = ensure_worktree_gitignore(work_dir)
+    eval_path = (work_dir / eval_file).resolve()
+    check_opt(eval_path.is_relative_to(work_dir) and eval_path.is_file(), f"Missing evaluator script: {eval_path}")
+
+    if gi_changed or run_git_cmd(work_dir, "status", "--porcelain", "--", ".gitignore", eval_file):
+        run_git_cmd(work_dir, "add", "--", ".gitignore", eval_file)
+        git_commit(work_dir, "chore(ratchet): lock autoresearch baseline scaffold")
+
+    eval_digest = sha256_file(eval_path)
+    (work_dir / ".eval.sha256").write_text(f"{eval_digest}  {eval_file}\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            os.chmod(eval_path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+        except OSError:
+            pass
+
+    base_commit = run_git_cmd(work_dir, "rev-parse", "HEAD")
+    baseline = run_eval_once(work_dir, resolved_eval_cmd, timeout_sec)
+    check_opt(
+        baseline.metric is not None,
+        f"Baseline Run 0 failed or emitted no 'metric: <float>' line:\n{baseline.log_tail}",
+    )
+
+    cfg: dict[str, Any] = {
+        "schema": 1,
+        "project_root": str(repo_root),
+        "work_dir": str(work_dir),
+        "slug": slug,
+        "branch": branch,
+        "goal": goal.strip(),
+        "target_glob": target_glob,
+        "eval_file": eval_file,
+        "eval_cmd": resolved_eval_cmd,
+        "eval_sha256": eval_digest,
+        "direction": direction,
+        "rounds_cap": rounds_cap,
+        "noise_floor": float(noise_floor),
+        "seeds": seeds,
+        "timeout_sec": timeout_sec,
+        "base_commit": base_commit,
+        "baseline_metric": float(baseline.metric),
+        "best_metric": float(baseline.metric),
+        "best_commit": base_commit,
+        "rounds_run": 0,
+        "consecutive_discards": 0,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    (work_dir / ".scalar_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    append_tsv_row(work_dir / "results.tsv", base_commit, float(baseline.metric), baseline.duration_ms, "keep", "baseline")
+    return {
+        "slug": slug,
+        "branch": branch,
+        "work_dir": str(work_dir),
+        "base_commit": base_commit,
+        "eval_sha256": eval_digest,
+        "baseline_metric": float(baseline.metric),
+        "baseline_duration_ms": baseline.duration_ms,
+    }
+
+
+def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
+    work_dir = Path(work_dir_arg).expanduser().resolve()
+    cfg_path = work_dir / ".scalar_config.json"
+    check_opt(cfg_path.is_file(), f"Missing .scalar_config.json in {work_dir}; run init first")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+    check_opt(bool(hypothesis and hypothesis.strip()), "Hypothesis description cannot be empty")
+    verify_eval_integrity(work_dir, cfg)
+    check_opt(int(cfg["rounds_run"]) < int(cfg["rounds_cap"]), f"Rounds cap reached ({cfg['rounds_cap']})")
+    check_opt(int(cfg["consecutive_discards"]) < 8, "Plateau stop reached (8 consecutive discards)")
+
+    dirty_lines = [ln for ln in run_git_cmd(work_dir, "status", "--porcelain").splitlines() if ln.strip()]
+    check_opt(bool(dirty_lines), "No candidate edits detected in worktree")
+
+    clean_hyp = sanitize_tsv_text(hypothesis)
+    run_git_cmd(work_dir, "add", "-A")
+    git_commit(work_dir, f"exp: {clean_hyp}")
+    cand_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
+
+    added, deleted = enforce_target_scope(work_dir, str(cfg["target_glob"]))
+    net_lines = added - deleted
+
+    seeds = max(1, int(cfg.get("seeds", 1)))
+    runs = [
+        run_eval_once(
+            work_dir,
+            str(cfg["eval_cmd"]),
+            int(cfg["timeout_sec"]),
+            seed=(idx if seeds > 1 else None),
+        )
+        for idx in range(seeds)
+    ]
+    cfg["rounds_run"] = int(cfg["rounds_run"]) + 1
+
+    if any(r.metric is None for r in runs):
+        failed = next(r for r in runs if r.metric is None)
+        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
+        append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, failed.duration_ms, "crash", clean_hyp)
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        return {
+            "round": cfg["rounds_run"],
+            "status": "crash",
+            "reason": "timeout" if failed.timed_out else f"exit_{failed.exit_code}_or_missing_metric",
+            "best_metric": cfg["best_metric"],
+            "best_commit": cfg["best_commit"],
+            "consecutive_discards": cfg["consecutive_discards"],
+            "stop": cfg["rounds_run"] >= cfg["rounds_cap"] or cfg["consecutive_discards"] >= 8,
+            "log_tail": failed.log_tail,
+        }
+
+    metrics = [float(r.metric) for r in runs if r.metric is not None]
+    mean_metric = sum(metrics) / len(metrics)
+    mean_ms = int(sum(r.duration_ms for r in runs) / len(runs))
+    std_dev = (
+        math.sqrt(sum((m - mean_metric) ** 2 for m in metrics) / len(metrics))
+        if len(metrics) > 1
+        else 0.0
+    )
+    threshold = max(float(cfg["noise_floor"]), std_dev)
+
+    best = float(cfg["best_metric"])
+    direction = str(cfg["direction"])
+    gain_pct = relative_improvement_pct(mean_metric, best, direction)
+    better = is_strictly_better(mean_metric, best, direction, threshold)
+    tie = abs(mean_metric - best) <= threshold
+    cleanup_win = tie and net_lines < 0
+    bloat_hack = better and (0.0 < gain_pct < 0.20) and net_lines >= 20
+
+    if (better and not bloat_hack) or cleanup_win:
+        status = "keep"
+        if better:
+            cfg["best_metric"] = mean_metric
+        cfg["best_commit"] = cand_sha
+        cfg["consecutive_discards"] = 0
+        reason = "cleanup_win" if (cleanup_win and not better) else "metric_gain"
+    else:
+        status = "discard"
+        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
+        reason = "bloat_hack_rejected" if bloat_hack else "no_gain"
+
+    verify_eval_integrity(work_dir, cfg)
+    append_tsv_row(work_dir / "results.tsv", cand_sha, mean_metric, mean_ms, status, clean_hyp)
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+    return {
+        "round": cfg["rounds_run"],
+        "status": status,
+        "reason": reason,
+        "metric": round(mean_metric, 6),
+        "best_metric": round(float(cfg["best_metric"]), 6),
+        "best_commit": cfg["best_commit"],
+        "net_lines": net_lines,
+        "consecutive_discards": cfg["consecutive_discards"],
+        "handoff_recommended": (int(cfg["rounds_run"]) % 15 == 0),
+        "stop": cfg["rounds_run"] >= cfg["rounds_cap"] or cfg["consecutive_discards"] >= 8,
+    }
+
+
+def handoff_optimization(
+    work_dir_arg: str,
+    heldout_cmd: str | None = None,
+    emit_pawl_plan: bool = False,
+) -> dict[str, Any]:
+    work_dir = Path(work_dir_arg).expanduser().resolve()
+    cfg_path = work_dir / ".scalar_config.json"
+    check_opt(cfg_path.is_file(), f"Missing .scalar_config.json in {work_dir}; run init first")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    verify_eval_integrity(work_dir, cfg)
+
+    heldout_metric: float | None = None
+    if heldout_cmd:
+        ho_res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
+        check_opt(
+            ho_res.metric is not None,
+            f"Heldout evaluation failed or emitted no 'metric: <float>' line:\n{ho_res.log_tail}",
+        )
+        heldout_metric = float(ho_res.metric)
+
+    rows = read_tsv_rows(work_dir / "results.tsv")
+    keeps = [r for r in rows if r.get("status") == "keep" and r.get("description") != "baseline"]
+    discards = [r for r in rows if r.get("status") in ("discard", "crash")]
+    diff_stat = run_git_cmd(work_dir, "diff", f"{cfg['base_commit']}..HEAD", "--stat")
+
+    heldout_note = f" | Heldout: {heldout_metric:.6f}" if heldout_metric is not None else ""
+    lines = [
+        f"# HANDOFF: {cfg['slug']} (Round {cfg['rounds_run']}/{cfg['rounds_cap']})",
+        f"- Goal: {cfg['goal']} ({cfg['direction']} is better)",
+        f"- Scope: {cfg['target_glob']} | Eval: {cfg['eval_cmd']}",
+        f"- Trajectory: {cfg['baseline_metric']:.6f} ({cfg['base_commit'][:7]}) -> {cfg['best_metric']:.6f} ({cfg['best_commit'][:7]}){heldout_note}",
+        f"- Consecutive discards: {cfg['consecutive_discards']}/8",
+        "## Top Winning Hypotheses",
+        *([f"- {r['commit']} ({r['metric']}): {r['description']}" for r in keeps[-3:]] or ["- Baseline still holds"]),
+        "## Recent Dead Ends (Skip)",
+        *([f"- {r['status']} ({r['metric']}): {r['description']}" for r in discards[-3:]] or ["- None recorded"]),
+        "## Resumption Rule",
+        "- Start a fresh cache-warm session with immutable program.md + eval.py prefix.",
+    ]
+    handoff_path = work_dir / "HANDOFF.md"
+    handoff_path.write_text("\n".join(lines[:15]) + "\n", encoding="utf-8")
+
+    result: dict[str, Any] = {
+        "slug": cfg["slug"],
+        "handoff_path": str(handoff_path),
+        "base_commit": cfg["base_commit"],
+        "best_commit": cfg["best_commit"],
+        "baseline_metric": cfg["baseline_metric"],
+        "best_metric": cfg["best_metric"],
+        "heldout_metric": heldout_metric,
+        "rounds_run": cfg["rounds_run"],
+        "keeps_count": len(keeps),
+        "diff_stat": diff_stat,
+    }
+
+    if emit_pawl_plan:
+        ui_target = any(ext in str(cfg["target_glob"]).lower() for ext in (".html", ".htm", ".css", ".tsx", ".jsx"))
+        acceptance = [
+            f"Locked grader ({cfg['eval_file']} sha256:{cfg['eval_sha256'][:12]}) reproduces metric {cfg['best_metric']:.6f} from baseline {cfg['baseline_metric']:.6f}",
+            f"Net diff {cfg['base_commit'][:7]}..{cfg['best_commit'][:7]} modifies only {cfg['target_glob']} with zero hardcoded eval bypasses",
+        ]
+        if heldout_metric is not None:
+            acceptance.append(f"Unseen heldout verification passes at metric {heldout_metric:.6f} without overfitting")
+        pawl_plan: dict[str, Any] = {
+            "title": f"Promote ratchet-optimize winner for {cfg['slug']} ({cfg['baseline_metric']:.4f} -> {cfg['best_metric']:.4f})",
+            "reference": f"Baseline commit {cfg['base_commit'][:12]} and locked evaluator {cfg['eval_file']}",
+            "acceptance": acceptance,
+            "ui": ui_target,
+            "implementer_session": f"ratchet-optimize-{cfg['slug']}",
+            "max_attempts": 3,
+            "require_adversarial_layers": True,
+        }
+        if not ui_target:
+            pawl_plan["ui_skip_reason"] = f"Scalar optimization scoped strictly to non-UI target pattern {cfg['target_glob']}."
+        plan_path = work_dir / "pawl-plan.json"
+        plan_path.write_text(json.dumps(pawl_plan, indent=2) + "\n", encoding="utf-8")
+        result["pawl_plan_path"] = str(plan_path)
+    return result
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Loxihart Ratchet Scalar Optimizer CLI (v1.1.0)")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", help="Create isolated worktree, lock eval.py SHA-256, and run Baseline Run 0")
+    p_init.add_argument("--project", default=".", help="Git repository root")
+    p_init.add_argument("--slug", required=True, help="Lowercase kebab-case experiment slug")
+    p_init.add_argument("--goal", required=True, help="Measurable optimization objective")
+    p_init.add_argument("--target", default="target.*", help="Allowed mutable file glob (default: target.*)")
+    p_init.add_argument("--eval-file", default="eval.py", help="Immutable evaluator script path relative to repo")
+    p_init.add_argument("--eval-cmd", default=None, help="Custom evaluator command (default: python -B <eval-file>)")
+    p_init.add_argument("--direction", choices=["higher", "lower"], default="higher")
+    p_init.add_argument("--rounds", type=int, default=50, help="Maximum experiment rounds (1..500)")
+    p_init.add_argument("--noise-floor", type=float, default=1e-6, help="Minimum improvement threshold")
+    p_init.add_argument("--seeds", type=int, default=1, help="Seeds per step on noisy evaluations (1..20)")
+    p_init.add_argument("--timeout", type=int, default=60, help="Per-run timeout in seconds (1..600)")
+    p_init.add_argument("--in-place", action="store_true", help="Run on current clean checkout instead of a worktree")
+
+    p_step = sub.add_parser("step", help="Commit candidate, enforce SHA/scope locks, score, and keep or revert")
+    p_step.add_argument("--work-dir", default=".", help="Path to active autoresearch worktree")
+    p_step.add_argument("--hypothesis", required=True, help="Short falsifiable hypothesis tested in this edit")
+
+    p_ho = sub.add_parser("handoff", help="Emit 15-line HANDOFF.md, run optional heldout check, and emit Pawl plan")
+    p_ho.add_argument("--work-dir", default=".", help="Path to active autoresearch worktree")
+    p_ho.add_argument("--heldout-cmd", default=None, help="Optional unseen heldout verification command")
+    p_ho.add_argument("--emit-pawl-plan", action="store_true", help="Write pawl-plan.json for outer Pawl checkpoint")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    ns = build_arg_parser().parse_args(argv)
+    try:
+        if ns.command == "init":
+            payload = init_optimization(
+                project_arg=ns.project,
+                slug=ns.slug,
+                goal=ns.goal,
+                target_glob=ns.target,
+                eval_file=ns.eval_file,
+                eval_cmd=ns.eval_cmd,
+                direction=ns.direction,
+                rounds_cap=ns.rounds,
+                noise_floor=ns.noise_floor,
+                seeds=ns.seeds,
+                timeout_sec=ns.timeout,
+                in_place=ns.in_place,
+            )
+        elif ns.command == "step":
+            payload = step_optimization(ns.work_dir, ns.hypothesis)
+        elif ns.command == "handoff":
+            payload = handoff_optimization(
+                ns.work_dir,
+                heldout_cmd=ns.heldout_cmd,
+                emit_pawl_plan=ns.emit_pawl_plan,
+            )
+        else:
+            raise OptimizeError(f"Unsupported subcommand: {ns.command}")
+        print(json.dumps(payload, indent=2))
+        return 0
+    except (OSError, OptimizeError, KeyError, TypeError, ValueError) as exc:
+        print(f"ratchet-optimize: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

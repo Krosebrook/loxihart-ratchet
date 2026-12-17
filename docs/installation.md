@@ -4,7 +4,7 @@ Loxihart Ratchet requires Python 3.10+ and Git. Neither `scripts/install.py` nor
 
 ## Install into a project repository
 
-Clone `Krosebrook/loxihart-ratchet` once and install the six skills into your target repository:
+Clone `Krosebrook/loxihart-ratchet` once and install the seven skills into your target repository:
 
 ```bash
 git clone https://github.com/Krosebrook/loxihart-ratchet.git
