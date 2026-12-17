@@ -32,7 +32,7 @@ Loxihart Ratchet locks high-risk refactors and multi-file migrations into small,
 - Hash-chained Pawl Ledger (`schema: 2`): Append-only `.ratchet/checkpoints/<id>/ledger.jsonl` linking `prev_sha256 -> event_sha256` with full `state.json` replay across workspace trees, file modes, archived gate reports, and referenced evidence files.
 - Executable `run-gate` verifier: Executes real test commands in an isolated process group with timeout reaping, verifies zero working-tree mutation during test runs, scans dirty and untracked files for leaked secrets and optional em-dash/placeholder prose slop, and archives transcripts automatically.
 - Three-layer adversarial review contract: Enforces `[SOURCED]` vs. `[GENERATED]` claim provenance, concrete mechanical counterexamples, `!` contradiction checks, Agreement Streak steelman challenges at `3+` agreements, and anti-rubber-stamp checks across `review-a` and `review-b`.
-- Zero-dependency Python stdlib MCP server (`scripts/pawl_mcp.py`): Exposes `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, and `pawl_attest` over JSON-RPC 2.0 `stdio`.
+- Zero-dependency Python stdlib MCP server (`scripts/pawl_mcp.py`): Exposes `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, `pawl_attest`, and the `ratchet-optimize` tools `pawl_optimize_init`, `pawl_optimize_step`, and `pawl_optimize_handoff` over JSON-RPC 2.0 `stdio`.
 - Commit-bound receipts (`attest` & `verify-receipt`): Emits `.ratchet/receipts/<slug>.json` bundles bound to the committed Git tree digest, verified against the closed checkpoint ledger (or `RATCHET_RECEIPT_KEY` HMAC-SHA256 in stateless CI) and optional `refs/notes/ratchet` Git notes.
 
 ## Quick start in a terminal (CLI)
@@ -60,7 +60,7 @@ Register the stdio MCP server in Claude Code:
 claude mcp add loxihart-ratchet -- python3 -B /abs/path/to/loxihart-ratchet/scripts/pawl_mcp.py
 ```
 
-## Six coordinated skills
+## Seven coordinated skills
 
 | Skill | Slash command | Role in the checkpoint cycle |
 | :--- | :--- | :--- |
@@ -70,6 +70,7 @@ claude mcp add loxihart-ratchet -- python3 -B /abs/path/to/loxihart-ratchet/scri
 | [`ratchet-ui-review`](plugins/loxihart-ratchet/skills/ratchet-ui-review/SKILL.md) | `/loxihart-ratchet:ratchet-ui-review` | Audit baseline vs. candidate UI captures and `200%` zoom reflow |
 | [`ratchet-adversarial-review`](plugins/loxihart-ratchet/skills/ratchet-adversarial-review/SKILL.md) | `/loxihart-ratchet:ratchet-adversarial-review` | Challenge diffs in two isolated 3-layer adversarial sessions |
 | [`ratchet-memory`](plugins/loxihart-ratchet/skills/ratchet-memory/SKILL.md) | `/loxihart-ratchet:ratchet-memory` | Distill verified invariants and resumption handoffs |
+| [`ratchet-optimize`](plugins/loxihart-ratchet/skills/ratchet-optimize/SKILL.md) | `/loxihart-ratchet:ratchet-optimize` | Run bounded scalar-metric optimization loops in an isolated worktree, then promote the winner into a checkpoint |
 
 ## Documentation index
 

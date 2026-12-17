@@ -543,8 +543,29 @@ class LoxihartOverhaulTests(unittest.TestCase):
         pawl_mcp.serve_stdio(in_buf, out_buf)
         responses = [json.loads(line) for line in out_raw.getvalue().decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(len(responses), 6)
-        self.assertEqual(len(responses[1]["result"]["tools"]), 7)
+        self.assertEqual(
+            sorted(t["name"] for t in responses[1]["result"]["tools"]),
+            sorted([
+                "pawl_init", "pawl_snapshot", "pawl_run_gate", "pawl_record",
+                "pawl_status", "pawl_close", "pawl_attest",
+                "pawl_optimize_init", "pawl_optimize_step", "pawl_optimize_handoff",
+            ]),
+        )
         self.assertFalse(responses[4]["result"]["isError"])
+
+    def test_mcp_server_runs_without_ratchet_optimize_installed(self) -> None:
+        # A host may install the ratchet skill on its own; the Pawl Ledger tools must still load.
+        solo = Path(self.tmp.name) / "solo-skills" / "ratchet"
+        shutil.copytree(SCRIPT_DIR.parent, solo, ignore=shutil.ignore_patterns("__pycache__"))
+        proc = subprocess.run(
+            [sys.executable, "-B", str(solo / "scripts" / "pawl_mcp.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("(7 tools)", proc.stdout)
 
     def test_mcp_content_length_framing_batch_and_error_codes(self) -> None:
         ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")

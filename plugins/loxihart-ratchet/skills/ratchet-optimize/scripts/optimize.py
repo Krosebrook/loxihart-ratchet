@@ -249,7 +249,9 @@ def matches_target_glob(rel_path: str, target_glob: str) -> bool:
 def enforce_target_scope(work_dir: Path, target_glob: str) -> tuple[int, int]:
     changed = [
         ln.strip()
-        for ln in run_git_cmd(work_dir, "diff", "--name-only", "HEAD~1").splitlines()
+        # --no-renames lists both sides of a rename, so moving a non-target file
+        # into a target-matching name still counts as touching the non-target path.
+        for ln in run_git_cmd(work_dir, "diff", "--name-only", "--no-renames", "HEAD~1").splitlines()
         if ln.strip()
     ]
     check_opt(bool(changed), "Candidate commit contains zero changed files")
@@ -259,7 +261,7 @@ def enforce_target_scope(work_dir: Path, target_glob: str) -> tuple[int, int]:
         raise OptimizeError(f"Anti-cheat revert: modified paths outside '{target_glob}': {outside}")
 
     added, deleted = 0, 0
-    for row in run_git_cmd(work_dir, "diff", "--numstat", "HEAD~1").splitlines():
+    for row in run_git_cmd(work_dir, "diff", "--numstat", "--no-renames", "HEAD~1").splitlines():
         parts = row.split("\t")
         if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
             added += int(parts[0])
@@ -315,6 +317,11 @@ def init_optimization(
     check_opt(1 <= rounds_cap <= 500, "rounds_cap must be between 1 and 500")
     check_opt(1 <= seeds <= 20, "seeds must be between 1 and 20")
     check_opt(1 <= timeout_sec <= 600, "timeout_sec must be between 1 and 600")
+
+    check_opt(
+        not matches_target_glob(eval_file, target_glob),
+        f"Target glob '{target_glob}' also matches the evaluator '{eval_file}'; the grader must stay outside the mutable scope",
+    )
 
     repo_root = Path(project_arg).expanduser().resolve()
     top = Path(run_git_cmd(repo_root, "rev-parse", "--show-toplevel")).resolve()

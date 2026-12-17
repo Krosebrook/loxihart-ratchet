@@ -24,7 +24,11 @@ for _p in (SCRIPT_DIR, OPTIMIZE_DIR):
         sys.path.insert(0, str(_p))
 
 import checkpoint  # noqa: E402
-import optimize  # noqa: E402
+
+try:
+    import optimize  # noqa: E402
+except ImportError:  # ratchet-optimize not installed beside ratchet: keep the Pawl Ledger tools working
+    optimize = None
 
 SERVER_NAME = "loxihart-ratchet-pawl"
 SERVER_VERSION = "1.1.0"
@@ -174,8 +178,14 @@ TOOLS_CATALOG: list[dict[str, Any]] = [
     },
 ]
 
+OPTIMIZE_TOOL_NAMES = frozenset({"pawl_optimize_init", "pawl_optimize_step", "pawl_optimize_handoff"})
+if optimize is None:
+    TOOLS_CATALOG = [tool for tool in TOOLS_CATALOG if tool["name"] not in OPTIMIZE_TOOL_NAMES]
+
 
 def execute_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if name in OPTIMIZE_TOOL_NAMES and optimize is None:
+        raise ValueError(f"{name} needs the ratchet-optimize skill installed beside ratchet")
     if name == "pawl_optimize_init":
         return optimize.init_optimization(
             project_arg=arguments["project"],
@@ -362,7 +372,7 @@ def run_self_test() -> int:
     fallback_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})
     assert isinstance(fallback_resp, dict) and fallback_resp["result"]["protocolVersion"] == DEFAULT_PROTOCOL_VERSION
     list_resp = handle_rpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"})
-    assert isinstance(list_resp, dict) and len(list_resp["result"]["tools"]) == 10
+    assert isinstance(list_resp, dict) and len(list_resp["result"]["tools"]) == (7 if optimize is None else 10)
     print(f"MCP self-test passed: {SERVER_NAME} v{SERVER_VERSION} ({len(TOOLS_CATALOG)} tools).")
     return 0
 
