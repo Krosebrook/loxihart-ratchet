@@ -591,6 +591,23 @@ class LoxihartOverhaulTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
         self.assertIn("(10 tools)", proc.stdout)
 
+    def test_mcp_server_keeps_its_checkpoint_when_embedded_behind_a_decoy_path(self) -> None:
+        # Imported into a process whose sys.path already holds a decoy dir ahead of ratchet's own folder.
+        decoy = Path(self.tmp.name) / "decoy-path"
+        decoy.mkdir()
+        (decoy / "checkpoint.py").write_text("raise SystemExit('decoy checkpoint imported')\n", encoding="utf-8")
+        code = (
+            "import sys\n"
+            f"sys.path[:0] = [{str(decoy)!r}, {str(SCRIPT_DIR)!r}]\n"
+            "import pawl_mcp, checkpoint\n"
+            "print(checkpoint.__file__)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertEqual(Path(proc.stdout.strip()).resolve().parent, SCRIPT_DIR.resolve())
+
     def test_mcp_content_length_framing_batch_and_error_codes(self) -> None:
         ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")
         framed = f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii") + ping_bytes

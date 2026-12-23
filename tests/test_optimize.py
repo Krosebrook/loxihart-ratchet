@@ -299,5 +299,17 @@ class RatchetOptimizeTests(unittest.TestCase):
         result = optimize.step_optimization(str(work_dir), "raise the accented target")
         self.assertEqual(result["status"], "keep", result)
 
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_init_refuses_target_that_is_already_a_symlink(self) -> None:
+        # A committed symlink target lets the evaluator read a file the scope check never sees.
+        outside = Path(self.tmp.name) / "outside.txt"
+        outside.write_text("1.0\n", encoding="utf-8")
+        (self.repo / "target.txt").unlink()
+        os.symlink(str(outside), self.repo / "target.txt")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "symlinked target"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            self._init()
+
 if __name__ == "__main__":
     unittest.main()

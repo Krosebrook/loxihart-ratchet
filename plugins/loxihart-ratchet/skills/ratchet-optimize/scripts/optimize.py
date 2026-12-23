@@ -63,18 +63,23 @@ def run_git_cmd(cwd: Path, *args: str) -> str:
         raise OptimizeError(f"Git command failed ({' '.join(args)}): {err or exc.returncode}") from exc
 
 
+def git_z(cwd: Path, *args: str) -> list[str]:
+    """Run a git command with NUL-terminated output and return its fields undecorated."""
+    try:
+        out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        err = exc.stderr.decode("utf-8", errors="replace").strip()
+        raise OptimizeError(f"Git command failed ({' '.join(args)}): {err or exc.returncode}") from exc
+    return [os.fsdecode(field) for field in out.split(b"\0") if field]
+
+
 def git_diff_z(cwd: Path, *args: str) -> list[str]:
     """Run `git diff -z ...` and return NUL-separated fields as literal paths.
 
     Newline output quotes non-ASCII and unusual names (core.quotePath), so a
     legitimate target like `targ\u00e9.txt` would read back as `"targ\\303\\251.txt"`.
     """
-    try:
-        out = subprocess.check_output(["git", "-C", str(cwd), "diff", "-z", *args], stderr=subprocess.PIPE)
-    except subprocess.CalledProcessError as exc:
-        err = exc.stderr.decode("utf-8", errors="replace").strip()
-        raise OptimizeError(f"Git command failed (diff -z {' '.join(args)}): {err or exc.returncode}") from exc
-    return [os.fsdecode(field) for field in out.split(b"\0") if field]
+    return git_z(cwd, "diff", "-z", *args)
 
 
 def git_commit(cwd: Path, message: str) -> None:
@@ -393,6 +398,15 @@ def init_optimization(
     top = Path(run_git_cmd(repo_root, "rev-parse", "--show-toplevel")).resolve()
     same = os.path.samefile(top, repo_root) if (top.exists() and repo_root.exists()) else (top == repo_root)
     check_opt(same, "--project must point directly to the Git repository root")
+
+    # A target that is already a symlink lets the evaluator read a file the scope check never sees.
+    # ls-files -s -z emits "<mode> <sha> <stage>\t<path>" per entry.
+    linked_targets = [
+        entry.split("\t", 1)[1]
+        for entry in git_z(repo_root, "ls-files", "-s", "-z")
+        if "\t" in entry and entry.startswith("120000 ") and matches_target_glob(entry.split("\t", 1)[1], target_glob)
+    ]
+    check_opt(not linked_targets, f"Target paths are symlinks, which the scope check cannot follow: {linked_targets}")
 
     resolved_eval_cmd = eval_cmd or f'"{Path(sys.executable).as_posix()}" -B "{eval_file}"'
     branch = f"autoresearch/{slug}"
