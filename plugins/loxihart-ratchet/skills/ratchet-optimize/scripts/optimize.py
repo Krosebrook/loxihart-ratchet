@@ -160,15 +160,39 @@ def split_command_args(command_str: str, is_windows: bool | None = None) -> list
         except ValueError as exc:
             raise OptimizeError(f"Invalid command quoting: {exc}") from exc
 
+    # Double quotes follow the Windows C runtime: a run of 2n backslashes before " gives n backslashes
+    # and the quote acts as a delimiter, 2n+1 gives n backslashes and a literal quote, "" inside a quoted
+    # part gives a literal quote, and backslashes anywhere else are literal. Single quotes are kept as
+    # a convenience for hand-written commands; inside them \\' is a literal quote.
     tokens: list[str] = []
     buf: list[str] = []
     quote: str | None = None
     in_token = False
     idx = 0
-    while idx < len(command_str):
+    length = len(command_str)
+    while idx < length:
         ch = command_str[idx]
+        if ch == "\\" and quote != "'":
+            end = idx
+            while end < length and command_str[end] == "\\":
+                end += 1
+            run = end - idx
+            in_token = True
+            if end < length and command_str[end] == '"':
+                buf.append("\\" * (run // 2))
+                if run % 2:
+                    buf.append('"')
+                    end += 1
+            else:
+                buf.append("\\" * run)
+            idx = end
+            continue
+        if quote == '"' and ch == '"' and idx + 1 < length and command_str[idx + 1] == '"':
+            buf.append('"')
+            idx += 2
+            continue
         if quote is not None:
-            if ch == "\\" and idx + 1 < len(command_str) and command_str[idx + 1] == quote:
+            if ch == "\\" and idx + 1 < length and command_str[idx + 1] == quote:
                 buf.append(quote)
                 idx += 2
                 continue
@@ -738,7 +762,8 @@ def init_optimization(
         check_opt(
             not left_behind,
             f"Evaluator created untracked files during Baseline Run 0: {left_behind}; "
-            "write them outside the repository or add them to .gitignore",
+            "write them outside the repository. Ignore only output the evaluator never reads back, such as "
+            "build files: an ignored score cache outlives each evaluation and every later candidate could reuse it",
         )
         failed_base = next((r for r in baseline_runs if r.metric is None), None)
         check_opt(

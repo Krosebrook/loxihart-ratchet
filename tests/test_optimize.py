@@ -773,6 +773,27 @@ class RatchetOptimizeTests(unittest.TestCase):
             line = optimize.shell_command(["git", "-C", r"C:\repo&x", "checkout", "topic&cd>pwned", "50%off"])
         self.assertEqual(line, '"git" "-C" "C:\\repo&x" "checkout" "topic&cd>pwned" "50"^%"off"')
 
+    def test_windows_split_matches_list2cmdline_backslash_rules(self) -> None:
+        # list2cmdline doubles a backslash run before a quote; the split must undo that, not read
+        # the last backslash as escaping the closing quote.
+        cases = [
+            ["python", "eval.py", "--data", "C:\\benchmark data\\"],
+            ["python", "-c", 'print("hi")', "a\\\\b", "x\\\\"],
+            ["tool", 'say \\"quoted\\"', "C:\\", "plain\\path"],
+        ]
+        for args in cases:
+            with self.subTest(args=args):
+                line = subprocess.list2cmdline(args)
+                self.assertEqual(optimize.split_command_args(line, is_windows=True), args)
+
+    @unittest.skipUnless(os.name == "nt", "compares against the C runtime's own argument split")
+    def test_windows_split_matches_the_c_runtime(self) -> None:
+        tail = '"C:\\data dir\\" a\\\\b "x\\"y" "say ""hi""" \\"bare'
+        line = f'"{sys.executable}" -c "import json, sys; print(json.dumps(sys.argv[1:]))" {tail}'
+        out = subprocess.run(line, check=True, capture_output=True, text=True)
+        expected = [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", *json.loads(out.stdout)]
+        self.assertEqual(optimize.split_command_args(line, is_windows=True), expected)
+
     def test_shell_command_doubles_backslashes_before_a_closing_quote_on_windows(self) -> None:
         # Unpaired, the final \\" of "C:\\" would reach the program as a literal quote.
         with mock.patch.object(optimize.os, "name", "nt"):
