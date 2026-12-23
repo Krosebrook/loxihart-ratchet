@@ -709,6 +709,26 @@ class RatchetOptimizeTests(unittest.TestCase):
         current = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True)
         self.assertEqual(current.strip(), branch)
 
+    @unittest.skipUnless(os.name == "nt", "the branch name below is a cmd.exe injection")
+    def test_recovery_command_quotes_a_branch_name_for_cmd(self) -> None:
+        # Windows forbids > in ref file names, so the proof is the exact branch coming back: unquoted,
+        # cmd.exe would run `git checkout topic`, which fails, then `cd` as a second command.
+        branch = "topic&cd"
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-qb", branch], check=True)
+        (self.repo / "eval.py").write_text("print('no metric here')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "silent eval"], check=True)
+        with self.assertRaises(optimize.OptimizeError) as ctx:
+            self._init(in_place=True)
+        command = str(ctx.exception).split("first run: ", 1)[1].splitlines()[0]
+        subprocess.run(command, shell=True, check=True, capture_output=True, cwd=self.tmp.name)
+        current = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True)
+        self.assertEqual(current.strip(), branch)
+
+    def test_shell_command_quotes_cmd_metacharacters_on_windows(self) -> None:
+        with mock.patch.object(optimize.os, "name", "nt"):
+            line = optimize.shell_command(["git", "-C", r"C:\repo&x", "checkout", "topic&cd>pwned", "50%off"])
+        self.assertEqual(line, '"git" "-C" "C:\\repo&x" "checkout" "topic&cd>pwned" "50"^%"off"')
+
     def test_in_place_recovery_lists_files_the_baseline_evaluator_left(self) -> None:
         (self.repo / "eval.py").write_text(
             EVAL_PY + "Path('out.txt').write_text('x', encoding='utf-8')\n", encoding="utf-8"
@@ -740,6 +760,22 @@ class RatchetOptimizeTests(unittest.TestCase):
             optimize.step_optimization(str(work_dir), "raise")
         self.assertEqual(self._head(work_dir), best)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
+
+    def test_step_recovers_when_the_evaluator_links_the_config(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "import os\nif float(first) > 1.5:\n    os.link('.scalar_config.json', '../linked-config.json')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "eval links config on a gain"], check=True)
+        work_dir = self._init()
+        best = self._head(work_dir)
+        rows_before = (work_dir / "results.tsv").read_text(encoding="utf-8")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "hard link"):
+            optimize.step_optimization(str(work_dir), "raise")
+        self.assertEqual(self._head(work_dir), best)
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
+        self.assertEqual((work_dir / "results.tsv").read_text(encoding="utf-8"), rows_before)
 
     def test_unreadable_config_still_removes_an_earlier_promotion_plan(self) -> None:
         work_dir = self._init()

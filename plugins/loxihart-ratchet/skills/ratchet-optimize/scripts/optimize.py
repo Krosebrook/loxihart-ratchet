@@ -207,9 +207,15 @@ def sanitize_tsv_text(text: str) -> str:
     return " ".join(cleaned.split())[:140]
 
 
+def cmd_quote(arg: str) -> str:
+    """Quote one argument for cmd.exe: inside double quotes & | < > ^ are literal. % still expands there,
+    so it is closed out and escaped with ^, which cmd.exe honors only outside quotes."""
+    return '"' + arg.replace('"', '""').replace("%", '"^%"') + '"'
+
+
 def shell_command(args: list[str]) -> str:
-    """Quote a command for the user's shell, so branch names and paths reach git as plain text."""
-    return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+    """Quote a command for the user's shell (cmd.exe on Windows), so branch names and paths reach git as text."""
+    return " ".join(cmd_quote(a) for a in args) if os.name == "nt" else shlex.join(args)
 
 
 def linked_path_problem(path: Path) -> str | None:
@@ -830,6 +836,12 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         # always the champion: a target-only commit made outside step can sit in between.
         run_git_cmd(work_dir, "reset", "--mixed", "-q", str(cfg["best_commit"]))
         raise
+    # The evaluator runs after the pre-commit check, so check the files this round still writes again.
+    # A refusal from here on would leave HEAD on a candidate that best_commit does not name.
+    linked_now = [p for p in (linked_path_problem(cfg_path), linked_path_problem(work_dir / "results.tsv")) if p]
+    if linked_now:
+        run_git_cmd(work_dir, "reset", "--mixed", "-q", str(cfg["best_commit"]))
+        raise OptimizeError(f"Run state changed during evaluation: {linked_now}; refusing to write through it")
     cfg["rounds_run"] = int(cfg["rounds_run"]) + 1
 
     # Rejections return to the recorded champion, not HEAD~1: a target-only commit made outside
