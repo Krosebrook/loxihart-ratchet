@@ -532,6 +532,17 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertEqual(self._head(work_dir), base)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
 
+    def test_discard_after_an_outside_commit_restores_the_recorded_best_commit(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "target.txt").write_text("0.5\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-qam", "manual target edit"], check=True)
+        (work_dir / "target.txt").write_text("0.0\n", encoding="utf-8")
+        result = optimize.step_optimization(str(work_dir), "lower")
+        self.assertEqual(result["status"], "discard", result)
+        self.assertEqual(self._head(work_dir), best)
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "1.0\n")
+
     def test_handoff_marks_svg_target_as_ui(self) -> None:
         self._commit_paths("target.svg")
         work_dir = self._init()

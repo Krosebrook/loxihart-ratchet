@@ -713,10 +713,12 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         raise
     cfg["rounds_run"] = int(cfg["rounds_run"]) + 1
 
+    # Rejections return to the recorded champion, not HEAD~1: a target-only commit made outside
+    # step can sit between them, and it was scored together with this candidate.
     mutated = tracked_changes(work_dir)
     if mutated:
         # The score came from files the evaluator rewrote, not from the committed candidate.
-        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, runs[0].duration_ms, "crash", clean_hyp)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -733,7 +735,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
 
     if any(r.metric is None for r in runs):
         failed = next(r for r in runs if r.metric is None)
-        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, failed.duration_ms, "crash", clean_hyp)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
@@ -776,7 +778,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         reason = "cleanup_win" if (cleanup_win and not better) else "metric_gain"
     else:
         status = "discard"
-        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         reason = "bloat_hack_rejected" if bloat_hack else "no_gain"
 
