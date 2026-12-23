@@ -234,8 +234,9 @@ def aggregate_metrics(metrics: list[float]) -> tuple[float, float]:
 
 def ensure_worktree_gitignore(work_dir: Path) -> bool:
     gi = work_dir / ".gitignore"
-    # Appending through a symlink would write into whatever file it points at, possibly outside the repo.
-    check_opt(not gi.is_symlink(), f"{gi} is a symlink; refusing to append ignore rules through it")
+    # Appending through a symlink or into a hard-linked file would change another file, possibly outside the repo.
+    problem = linked_path_problem(gi)
+    check_opt(problem is None, f"{problem}; refusing to append ignore rules through it")
     existing = gi.read_text(encoding="utf-8").splitlines() if gi.is_file() else []
     missing = [entry for entry in GITIGNORE_LINES if entry not in existing]
     if not missing:
@@ -599,9 +600,10 @@ def init_optimization(
         dirty = run_git_cmd(repo_root, "status", "--porcelain")
         check_opt(not dirty, "Refusing --in-place on a dirty working tree; omit --in-place to use an isolated worktree")
         # Ignored files pass the clean-tree check, so an ignored run-state link would be written through.
+        # .gitignore gets the ignore rules appended, so check it here too, before the branch exists.
         linked_state = sorted(
             problem
-            for n in GITIGNORE_LINES
+            for n in (*GITIGNORE_LINES, ".gitignore")
             if not n.endswith("/") and (problem := linked_path_problem(repo_root / n)) is not None
         )
         check_opt(not linked_state, f"Run-state paths in the checkout are links; refusing to write through them: {linked_state}")

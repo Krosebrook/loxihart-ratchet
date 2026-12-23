@@ -725,6 +725,20 @@ class RatchetOptimizeTests(unittest.TestCase):
         cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["baseline_metric"], 1.0)
 
+    def test_in_place_init_refuses_a_hard_linked_gitignore(self) -> None:
+        shared = Path(self.tmp.name) / "shared-ignore.txt"
+        shared.write_text("*.tmp\n", encoding="utf-8")
+        os.link(shared, self.repo / ".gitignore")
+        subprocess.run(["git", "-C", str(self.repo), "add", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "shared ignore"], check=True)
+        start = self._head(self.repo)
+        with self.assertRaisesRegex(optimize.OptimizeError, "hard link"):
+            self._init(in_place=True)
+        self.assertEqual(shared.read_text(encoding="utf-8"), "*.tmp\n")
+        self.assertEqual(self._head(self.repo), start)
+        branches = subprocess.check_output(["git", "-C", str(self.repo), "branch", "--list", "autoresearch/*"], text=True)
+        self.assertEqual(branches.strip(), "")
+
     def test_in_place_init_refuses_a_hard_linked_run_state_file(self) -> None:
         (self.repo / ".gitignore").write_text("results.tsv\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.repo), "add", ".gitignore"], check=True)
