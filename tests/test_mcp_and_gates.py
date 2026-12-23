@@ -567,6 +567,28 @@ class LoxihartOverhaulTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
         self.assertIn("(7 tools)", proc.stdout)
 
+    def test_mcp_server_ignores_decoy_checkpoint_in_ratchet_optimize(self) -> None:
+        # A checkpoint.py beside optimize.py must not replace ratchet's own checkpoint module.
+        skills = Path(self.tmp.name) / "decoy-skills"
+        shutil.copytree(SCRIPT_DIR.parent, skills / "ratchet", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(
+            SCRIPT_DIR.parent.parent / "ratchet-optimize",
+            skills / "ratchet-optimize",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (skills / "ratchet-optimize" / "scripts" / "checkpoint.py").write_text(
+            "raise SystemExit('decoy checkpoint imported')\n", encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(skills / "ratchet" / "scripts" / "pawl_mcp.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertIn("(10 tools)", proc.stdout)
+
     def test_mcp_content_length_framing_batch_and_error_codes(self) -> None:
         ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")
         framed = f"Content-Length: {len(ping_bytes)}\r\n\r\n".encode("ascii") + ping_bytes

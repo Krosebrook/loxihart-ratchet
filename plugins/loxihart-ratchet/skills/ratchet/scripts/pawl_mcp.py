@@ -19,9 +19,12 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OPTIMIZE_DIR = SCRIPT_DIR.parent.parent / "ratchet-optimize" / "scripts"
-for _p in (SCRIPT_DIR, OPTIMIZE_DIR):
-    if _p.is_dir() and str(_p) not in sys.path:
-        sys.path.insert(0, str(_p))
+# ratchet's own folder goes first and ratchet-optimize's last, so a module in the
+# sibling skill can never shadow checkpoint or any other ratchet module.
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+if OPTIMIZE_DIR.is_dir() and str(OPTIMIZE_DIR) not in sys.path:
+    sys.path.append(str(OPTIMIZE_DIR))
 
 import checkpoint  # noqa: E402
 
