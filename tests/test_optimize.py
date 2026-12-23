@@ -368,6 +368,10 @@ class RatchetOptimizeTests(unittest.TestCase):
         # Only bytecode is skipped there; a score file beside it is heldout output.
         self._assert_heldout_cache_refused("__pycache__/score.txt")
 
+    def test_heldout_cache_named_like_bytecode_is_refused(self) -> None:
+        # Evaluations run with PYTHONDONTWRITEBYTECODE, so a new .pyc is output the command wrote itself.
+        self._assert_heldout_cache_refused("__pycache__/score.cpython-313.pyc")
+
     def test_heldout_cache_under_the_ratchet_folder_is_refused(self) -> None:
         # Only .ratchet/worktrees/ (an in-place run's worktrees) is skipped.
         self._assert_heldout_cache_refused(".ratchet/score.txt")

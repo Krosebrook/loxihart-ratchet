@@ -95,15 +95,16 @@ def untracked_files(work_dir: Path) -> list[str]:
 
 
 def nontracked_files(work_dir: Path) -> list[str]:
-    """Untracked paths including ignored ones, minus run state, worktrees and Python bytecode.
+    """Untracked paths including ignored ones, minus run state and an in-place run's worktrees.
 
     A heldout command can keep a cache in an ignored folder, so `untracked_files` alone cannot see it.
-    Skips are kept narrow: any other file under `.ratchet/` or `__pycache__/` could be a score cache.
+    Skips are kept narrow: any other file under `.ratchet/` could be a score cache. Bytecode is not
+    skipped either, since evaluations run with PYTHONDONTWRITEBYTECODE: a new .pyc was written on purpose.
     """
     state = {n for n in GITIGNORE_LINES if not n.endswith("/")}
     paths = []
     for path in git_z(work_dir, "ls-files", "-z", "--others"):
-        if path.startswith(".ratchet/worktrees/") or path in state or path.endswith(".pyc"):
+        if path.startswith(".ratchet/worktrees/") or path in state:
             continue
         paths.append(path)
     return paths
