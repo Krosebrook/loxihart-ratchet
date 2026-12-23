@@ -788,7 +788,7 @@ class RatchetOptimizeTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "compares against the C runtime's own argument split")
     def test_windows_split_matches_the_c_runtime(self) -> None:
-        tail = '"C:\\data dir\\" a\\\\b "x\\"y" "say ""hi""" \\"bare'
+        tail = '"C:\\data dir\\\\" a\\\\b "x\\"y" "say ""hi""" \\"bare'
         line = f'"{sys.executable}" -c "import json, sys; print(json.dumps(sys.argv[1:]))" {tail}'
         out = subprocess.run(line, check=True, capture_output=True, text=True)
         expected = [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", *json.loads(out.stdout)]
