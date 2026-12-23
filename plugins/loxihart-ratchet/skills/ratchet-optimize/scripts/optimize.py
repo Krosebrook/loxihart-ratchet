@@ -260,6 +260,16 @@ def enforce_target_scope(work_dir: Path, target_glob: str) -> tuple[int, int]:
         run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
         raise OptimizeError(f"Anti-cheat revert: modified paths outside '{target_glob}': {outside}")
 
+    # A target replaced by a symlink lets the evaluator read a non-target file through it.
+    linked = [
+        row.split("\t", 1)[1]
+        for row in run_git_cmd(work_dir, "diff", "--raw", "--no-renames", "HEAD~1").splitlines()
+        if "\t" in row and row.split()[1] == "120000"
+    ]
+    if linked:
+        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        raise OptimizeError(f"Anti-cheat revert: target paths replaced by symlinks: {linked}")
+
     added, deleted = 0, 0
     for row in run_git_cmd(work_dir, "diff", "--numstat", "--no-renames", "HEAD~1").splitlines():
         parts = row.split("\t")

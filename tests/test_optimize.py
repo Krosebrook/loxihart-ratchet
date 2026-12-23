@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -91,6 +92,18 @@ class RatchetOptimizeTests(unittest.TestCase):
             optimize.step_optimization(str(work_dir), "rename notes into target scope")
         self.assertEqual(self._head(work_dir), base)
         self.assertTrue((work_dir / "notes.md").is_file())
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_step_reverts_target_replaced_by_symlink_to_non_target(self) -> None:
+        # target.txt -> notes.md would let the evaluator score a file outside the scope.
+        work_dir = self._init()
+        base = self._head(work_dir)
+        (work_dir / "target.txt").unlink()
+        os.symlink("notes.md", work_dir / "target.txt")
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            optimize.step_optimization(str(work_dir), "point target at notes")
+        self.assertEqual(self._head(work_dir), base)
+        self.assertFalse((work_dir / "target.txt").is_symlink())
 
     def test_init_refuses_target_glob_that_covers_the_evaluator(self) -> None:
         with self.assertRaisesRegex(optimize.OptimizeError, "evaluator"):
