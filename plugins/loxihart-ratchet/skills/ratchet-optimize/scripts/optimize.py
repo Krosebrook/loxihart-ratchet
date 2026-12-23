@@ -733,6 +733,7 @@ def init_optimization(
         "base_commit": base_commit,
         "baseline_metric": float(baseline.metric),
         "best_metric": float(baseline.metric),
+        "peak_metric": float(baseline.metric),
         "best_commit": base_commit,
         "rounds_run": 0,
         "consecutive_discards": 0,
@@ -855,9 +856,12 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     mean_ms = int(sum(r.duration_ms for r in runs) / len(runs))
     threshold = max(float(cfg["noise_floor"]), std_dev)
 
-    best = float(cfg["best_metric"])
     direction = str(cfg["direction"])
-    gain_pct = relative_improvement_pct(mean_metric, best, direction)
+    # Rounds are judged against the best score the run has reached, not the kept commit's own score.
+    # A cleanup win can keep a commit that scores up to one threshold lower; measuring the next round
+    # from that lower score would let repeated cleanups walk the metric down without limit.
+    peak = float(cfg.get("peak_metric", cfg["best_metric"]))
+    gain_pct = relative_improvement_pct(mean_metric, peak, direction)
     # A huge but finite gain can overflow to +/-inf as a percentage; that still compares correctly and
     # cannot trigger the bloat check. Only a non-finite score or spread leaves the candidate unscored.
     if not all(math.isfinite(v) for v in (mean_metric, std_dev)) or math.isnan(gain_pct):
@@ -875,16 +879,17 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
             "consecutive_discards": cfg["consecutive_discards"],
             "stop": cfg["rounds_run"] >= cfg["rounds_cap"] or cfg["consecutive_discards"] >= 8,
         }
-    better = is_strictly_better(mean_metric, best, direction, threshold)
-    tie = abs(mean_metric - best) <= threshold
+    better = is_strictly_better(mean_metric, peak, direction, threshold)
+    tie = abs(mean_metric - peak) <= threshold
     cleanup_win = tie and net_lines < 0
     bloat_hack = better and (0.0 < gain_pct < 0.20) and net_lines >= 20
 
     if (better and not bloat_hack) or cleanup_win:
         status = "keep"
-        # best_metric is the kept commit's own score, so handoff and later rounds
-        # compare against the current champion (a cleanup win can sit inside the noise band).
+        # best_metric is the kept commit's own score, so handoff can reproduce it; peak_metric only rises.
         cfg["best_metric"] = mean_metric
+        if is_strictly_better(mean_metric, peak, direction, 0.0):
+            cfg["peak_metric"] = mean_metric
         cfg["best_commit"] = cand_sha
         cfg["consecutive_discards"] = 0
         reason = "cleanup_win" if (cleanup_win and not better) else "metric_gain"

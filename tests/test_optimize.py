@@ -159,7 +159,7 @@ class RatchetOptimizeTests(unittest.TestCase):
         (work_dir / "target.txt").write_text("1.0\n\n", encoding="utf-8")
         self.assertEqual(optimize.step_optimization(str(work_dir), "no-op edit")["status"], "discard")
 
-    def test_step_rejects_evaluator_that_rewrites_tracked_files(self) -> None:
+    def test_init_rejects_evaluator_that_rewrites_tracked_files(self) -> None:
         (self.repo / "eval.py").write_text(
             EVAL_PY + "Path('target.txt').write_text('0.0\\n', encoding='utf-8')\n",
             encoding="utf-8",
@@ -167,6 +167,37 @@ class RatchetOptimizeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "mutating eval"], check=True)
         with self.assertRaisesRegex(optimize.OptimizeError, "changed tracked files"):
             self._init()
+
+    def test_step_rejects_candidate_whose_evaluation_rewrites_tracked_files(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "if float(first) > 1.5:\n    Path('notes.md').write_text('rewritten\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "eval rewrites notes on a gain"], check=True)
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        result = optimize.step_optimization(str(work_dir), "raise")
+        self.assertEqual(result["status"], "crash", result)
+        self.assertEqual(result["reason"], "evaluator_changed_tracked_files", result)
+        self.assertEqual(self._head(work_dir), best)
+        self.assertEqual((work_dir / "notes.md").read_text(encoding="utf-8"), "not a target\n")
+
+    def test_repeated_cleanup_wins_cannot_erode_the_best_score(self) -> None:
+        (self.repo / "target.txt").write_text("1.0\na\nb\nc\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "longer target"], check=True)
+        work_dir = self._init(noise_floor=0.01)
+        (work_dir / "target.txt").write_text("0.995\na\nb\n", encoding="utf-8")
+        first = optimize.step_optimization(str(work_dir), "trim, inside the noise band")
+        self.assertEqual((first["status"], first["reason"]), ("keep", "cleanup_win"), first)
+        kept = self._head(work_dir)
+        # 0.989 is within 0.01 of the kept 0.995 but not of the 1.0 the run had reached.
+        (work_dir / "target.txt").write_text("0.989\na\n", encoding="utf-8")
+        second = optimize.step_optimization(str(work_dir), "trim again, a little lower")
+        self.assertEqual((second["status"], second["reason"]), ("discard", "no_gain"), second)
+        self.assertEqual(self._head(work_dir), kept)
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["best_metric"], 0.995)
 
     def test_cleanup_win_records_the_kept_commits_metric(self) -> None:
         (self.repo / "target.txt").write_text("100.0\nextra\nlines\n", encoding="utf-8")

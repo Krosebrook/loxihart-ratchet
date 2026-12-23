@@ -14,7 +14,7 @@ Direction: `<higher|lower>` is better | Cap: `<rounds>` rounds | Timeout: `60s`
 ## Scope Boundaries
 - Mutable files: ONLY `<target-glob>`
 - Immutable files: `eval.py` (locked in `.eval.sha256` and checked against the baseline commit). `optimize.py` enforces only the target glob, so keep fixtures, heldout data, and dependency manifests outside `<target-glob>`; any edit to them is then reverted as out of scope.
-- Simplicity rule: Equal metric with deleted lines wins (`cleanup_win`). Gain `< 0.2%` adding `>= 20` net lines loses (`bloat_hack_rejected`).
+- Simplicity rule: Equal metric with deleted lines wins (`cleanup_win`). "Equal" and "better" are measured against the best score the run has reached (`peak_metric`), so repeated cleanups cannot walk the metric down; `best_metric` stays the kept commit's own score. Gain `< 0.2%` adding `>= 20` net lines loses (`bloat_hack_rejected`).
 
 ## Loop Discipline
 1. Read `results.tsv` and failure tails from `run.log`.
