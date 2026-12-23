@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 from pathlib import Path
 import re
 import shlex
@@ -399,14 +400,26 @@ def init_optimization(
     same = os.path.samefile(top, repo_root) if (top.exists() and repo_root.exists()) else (top == repo_root)
     check_opt(same, "--project must point directly to the Git repository root")
 
-    # A target that is already a symlink lets the evaluator read a file the scope check never sees.
-    # ls-files -s -z emits "<mode> <sha> <stage>\t<path>" per entry.
-    linked_targets = [
-        entry.split("\t", 1)[1]
+    # ls-files -s -z emits "<mode> <sha> <stage>\t<path>" per tracked entry.
+    tracked = [
+        (entry.split(" ", 1)[0], entry.split("\t", 1)[1])
         for entry in git_z(repo_root, "ls-files", "-s", "-z")
-        if "\t" in entry and entry.startswith("120000 ") and matches_target_glob(entry.split("\t", 1)[1], target_glob)
+        if "\t" in entry
     ]
+    # A target that is already a symlink lets the evaluator read a file the scope check never sees.
+    linked_targets = [path for mode, path in tracked if mode == "120000" and matches_target_glob(path, target_glob)]
     check_opt(not linked_targets, f"Target paths are symlinks, which the scope check cannot follow: {linked_targets}")
+    # A symlinked evaluator would be hashed at its destination here but compared as a link blob later.
+    eval_norm = posixpath.normpath(eval_file.replace("\\", "/"))
+    check_opt(
+        not any(mode == "120000" and path == eval_norm for mode, path in tracked),
+        f"Evaluator '{eval_file}' is a symlink; point --eval-file at the real grader file",
+    )
+    # Run state is written at the worktree root; a tracked file with the same name would be dirtied
+    # by Run 0 and then dragged into every candidate commit as an out-of-scope change.
+    artifact_names = {name for name in GITIGNORE_LINES if not name.endswith("/")}
+    clashes = sorted(path for _mode, path in tracked if path in artifact_names)
+    check_opt(not clashes, f"Project already tracks files that ratchet-optimize writes at the repo root: {clashes}")
 
     resolved_eval_cmd = eval_cmd or f'"{Path(sys.executable).as_posix()}" -B "{eval_file}"'
     branch = f"autoresearch/{slug}"

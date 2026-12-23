@@ -311,5 +311,26 @@ class RatchetOptimizeTests(unittest.TestCase):
         with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
             self._init()
 
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_init_refuses_evaluator_that_is_a_symlink(self) -> None:
+        # init would hash the link's destination while later steps compare the link blob itself.
+        (self.repo / "graders").mkdir()
+        (self.repo / "graders" / "real_eval.py").write_text(EVAL_PY, encoding="utf-8")
+        (self.repo / "eval.py").unlink()
+        os.symlink("graders/real_eval.py", self.repo / "eval.py")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "symlinked evaluator"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            self._init()
+
+    def test_init_refuses_tracked_file_named_like_an_optimizer_artifact(self) -> None:
+        # A tracked results.tsv would be dirtied by Run 0 and drag every candidate out of scope.
+        (self.repo / "results.tsv").write_text("kept by the project\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "results.tsv"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "tracked results"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "results.tsv"):
+            self._init()
+        self.assertFalse((self.repo / ".ratchet" / "worktrees" / "climb").exists())
+
 if __name__ == "__main__":
     unittest.main()
