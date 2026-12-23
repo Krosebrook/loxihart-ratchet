@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OPTIMIZE_DIR = REPO_ROOT / "plugins" / "loxihart-ratchet" / "skills" / "ratchet-optimize" / "scripts"
@@ -375,6 +376,77 @@ class RatchetOptimizeTests(unittest.TestCase):
         (work_dir / "target.html").unlink()
         (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
         self.assertEqual(optimize.step_optimization(str(work_dir), "drop the page, raise the metric")["status"], "keep")
+        optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        plan = json.loads((work_dir / "pawl-plan.json").read_text(encoding="utf-8"))
+        self.assertTrue(plan["ui"], plan)
+
+    def test_step_ignores_inherited_git_location_variables(self) -> None:
+        # GIT_DIR / GIT_WORK_TREE from the caller must not redirect git away from the worktree.
+        work_dir = self._init()
+        primary_head = self._head(self.repo)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        hostile = {"GIT_DIR": str(self.repo / ".git"), "GIT_WORK_TREE": str(self.repo)}
+        with mock.patch.dict(os.environ, hostile):
+            result = optimize.step_optimization(str(work_dir), "raise under hostile env")
+        self.assertEqual(result["status"], "keep", result)
+        self.assertEqual(self._head(self.repo), primary_head)
+        self.assertEqual((self.repo / "target.txt").read_text(encoding="utf-8"), "1.0\n")
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_init_refuses_target_glob_that_traverses_a_symlinked_folder(self) -> None:
+        outside = Path(self.tmp.name) / "outside-dir"
+        outside.mkdir()
+        (outside / "target.txt").write_text("1.0\n", encoding="utf-8")
+        os.symlink(str(outside), self.repo / "targets")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "symlinked folder"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            self._init(target_glob="targets/*.txt")
+
+    @unittest.skipIf(os.name == "nt", "process-group kill is POSIX-specific")
+    def test_interrupted_evaluation_kills_the_evaluator(self) -> None:
+        work_dir = self._init()
+        spawned: list[subprocess.Popen] = []
+        real_popen = subprocess.Popen
+
+        class InterruptingPopen(real_popen):  # type: ignore[misc, valid-type]
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                spawned.append(self)
+
+            def communicate(self, input=None, timeout=None):
+                if timeout and timeout > 10 and not getattr(self, "_interrupted", False):
+                    self._interrupted = True
+                    raise KeyboardInterrupt
+                return super().communicate(input, timeout)
+
+        cmd = f'"{Path(sys.executable).as_posix()}" -c "import time; time.sleep(30)"'
+        with mock.patch("subprocess.Popen", InterruptingPopen):
+            with self.assertRaises(KeyboardInterrupt):
+                optimize.run_eval_once(work_dir, cmd, 20, write_run_log=False)
+        self.assertTrue(spawned)
+        self.addCleanup(lambda: spawned[0].poll() is None and spawned[0].kill())
+        try:
+            spawned[0].wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            self.fail("evaluator survived the interrupt")
+
+    def test_interrupted_step_restores_the_recorded_best_commit(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with mock.patch.object(optimize, "run_eval_seeds", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                optimize.step_optimization(str(work_dir), "interrupted")
+        self.assertEqual(self._head(work_dir), best)
+        # The candidate edit is kept as an uncommitted change so the next step can retry it.
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
+
+    def test_handoff_marks_svg_target_as_ui(self) -> None:
+        self._commit_paths("target.svg")
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
         optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
         plan = json.loads((work_dir / "pawl-plan.json").read_text(encoding="utf-8"))
         self.assertTrue(plan["ui"], plan)

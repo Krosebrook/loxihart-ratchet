@@ -55,9 +55,30 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+# Inherited repository-location variables override `git -C`, so a caller with GIT_DIR or
+# GIT_WORK_TREE set could make the optimizer commit or reset the primary checkout.
+GIT_LOCATION_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
+
+
+def clean_git_env() -> dict[str, str]:
+    env = dict(os.environ)
+    for name in GIT_LOCATION_VARS:
+        env.pop(name, None)
+    return env
+
+
 def run_git_cmd(cwd: Path, *args: str) -> str:
     try:
-        out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE)
+        out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE, env=clean_git_env())
         return os.fsdecode(out).strip()
     except subprocess.CalledProcessError as exc:
         err = exc.stderr.decode("utf-8", errors="replace").strip()
@@ -67,7 +88,7 @@ def run_git_cmd(cwd: Path, *args: str) -> str:
 def git_z(cwd: Path, *args: str) -> list[str]:
     """Run a git command with NUL-terminated output and return its fields undecorated."""
     try:
-        out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE)
+        out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE, env=clean_git_env())
     except subprocess.CalledProcessError as exc:
         err = exc.stderr.decode("utf-8", errors="replace").strip()
         raise OptimizeError(f"Git command failed ({' '.join(args)}): {err or exc.returncode}") from exc
@@ -88,6 +109,7 @@ def git_commit(cwd: Path, message: str) -> None:
         ["git", "-C", str(cwd), "config", "user.email"],
         capture_output=True,
         check=False,
+        env=clean_git_env(),
     ).returncode == 0
     prefix = (
         []
@@ -198,7 +220,7 @@ def run_eval_once(
 ) -> ScalarEvalResult:
     cmd_tokens = split_command_args(eval_cmd)
     check_opt(bool(cmd_tokens), "Evaluation command cannot be empty")
-    env = dict(os.environ)
+    env = clean_git_env()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUTF8"] = "1"
     if seed is not None:
@@ -235,6 +257,15 @@ def run_eval_once(
                 out_txt, _ = proc.communicate(timeout=10)
             except subprocess.TimeoutExpired:
                 out_txt = ""
+        except BaseException:
+            # start_new_session keeps Ctrl+C away from the evaluator, so an interrupt here
+            # would otherwise leave it running after this process exits.
+            terminate_process_tree(proc)
+            try:
+                proc.communicate(timeout=10)
+            except BaseException:
+                pass
+            raise
     except OSError as exc:
         out_txt = str(exc)
         code = 127
@@ -278,6 +309,7 @@ def verify_eval_integrity(work_dir: Path, cfg: dict[str, Any]) -> None:
             ["git", "-C", str(work_dir), "merge-base", "--is-ancestor", base, "HEAD"],
             capture_output=True,
             check=False,
+            env=clean_git_env(),
         )
         check_opt(anc.returncode == 0, f"Anti-cheat abort: base commit {base[:12]} is not an ancestor of HEAD")
         base_blob = run_git_cmd(work_dir, "rev-parse", f"{base}:{cfg['eval_file']}")
@@ -413,6 +445,12 @@ def init_optimization(
     # A target that is already a symlink lets the evaluator read a file the scope check never sees.
     linked_targets = sorted(
         {path for mode, path in tracked if mode == "120000" and matches_target_glob(path, target_glob)}
+    )
+    # A symlinked folder on the glob's literal prefix sends target edits outside the repo, where git sees nothing.
+    glob_norm = target_glob.replace("\\", "/")
+    literal_prefix = re.split(r"[*?\[]", glob_norm, maxsplit=1)[0]
+    linked_targets += sorted(
+        {path for mode, path in tracked if mode == "120000" and literal_prefix.startswith(path + "/")}
     )
     check_opt(not linked_targets, f"Target paths are symlinks, which the scope check cannot follow: {linked_targets}")
     # A symlinked evaluator would be hashed at its destination here but compared as a link blob later.
@@ -564,7 +602,13 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     added, deleted = enforce_target_scope(work_dir, str(cfg["target_glob"]), str(cfg.get("base_commit") or ""))
     net_lines = added - deleted
 
-    runs = run_eval_seeds(work_dir, str(cfg["eval_cmd"]), int(cfg["timeout_sec"]), int(cfg.get("seeds", 1)))
+    try:
+        runs = run_eval_seeds(work_dir, str(cfg["eval_cmd"]), int(cfg["timeout_sec"]), int(cfg.get("seeds", 1)))
+    except BaseException:
+        # Interrupted or failed before a verdict: put HEAD back on the recorded champion and keep
+        # the candidate's edits uncommitted, so the next step can evaluate them again.
+        run_git_cmd(work_dir, "reset", "--mixed", "-q", "HEAD~1")
+        raise
     cfg["rounds_run"] = int(cfg["rounds_run"]) + 1
 
     mutated = tracked_changes(work_dir)
@@ -753,7 +797,7 @@ def handoff_optimization(
         if emit_pawl_plan:
             result["pawl_plan_skipped"] = "heldout regressed against the baseline; pick an earlier keep from results.tsv"
     elif emit_pawl_plan:
-        ui_exts = (".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte")
+        ui_exts = (".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte", ".svg")
         # Surviving target files plus every path the winner touched, deletions included, so removing
         # the last UI file cannot route the promotion around the UI gate.
         candidate_paths = set(git_z(work_dir, "ls-files", "-z")) | set(
