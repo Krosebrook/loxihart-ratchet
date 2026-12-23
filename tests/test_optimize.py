@@ -299,6 +299,38 @@ class RatchetOptimizeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "heldout"], check=True)
         return f'"{Path(sys.executable).as_posix()}" heldout.py'
 
+    def test_heldout_command_that_caches_its_score_is_refused(self) -> None:
+        # The cache would carry the winner's heldout score into the baseline run and hide a regression.
+        (self.repo / "heldout.py").write_text(
+            "from pathlib import Path\n"
+            "cache = Path('heldout-score.txt')\n"
+            "if not cache.exists():\n"
+            "    cache.write_text(str(10.0 - float(Path('target.txt').read_text().split()[0])))\n"
+            "print(f'metric: {float(cache.read_text())}')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "heldout.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "caching heldout"], check=True)
+        cmd = f'"{Path(sys.executable).as_posix()}" heldout.py'
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        with self.assertRaisesRegex(optimize.OptimizeError, "heldout-score.txt"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        # The leftover cache is recorded, so a second attempt cannot quietly reuse it.
+        with self.assertRaisesRegex(optimize.OptimizeError, "heldout-score.txt"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
+    def test_in_place_init_refuses_a_checkout_that_already_holds_run_state(self) -> None:
+        first = self._init(in_place=True)
+        cfg_before = (first / ".scalar_config.json").read_text(encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, ".scalar_config.json"):
+            self._init(in_place=True, slug="climb-two")
+        self.assertEqual((first / ".scalar_config.json").read_text(encoding="utf-8"), cfg_before)
+        branches = subprocess.check_output(["git", "-C", str(self.repo), "branch", "--list", "autoresearch/climb-two"], text=True)
+        self.assertEqual(branches.strip(), "")
+
     def test_regressed_heldout_removes_an_earlier_promotion_plan(self) -> None:
         cmd = self._commit_heldout_reversed()
         work_dir = self._init()

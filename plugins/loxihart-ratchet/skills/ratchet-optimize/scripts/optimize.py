@@ -607,13 +607,18 @@ def init_optimization(
             if not n.endswith("/") and (problem := linked_path_problem(repo_root / n)) is not None
         )
         check_opt(not linked_state, f"Run-state paths in the checkout are links; refusing to write through them: {linked_state}")
+        # Run state left by another in-place run is ignored on that run's branch, so it passes the
+        # clean-tree check; a new run would overwrite its config and append to its results.
+        held_state = sorted(n for n in GITIGNORE_LINES if not n.endswith("/") and os.path.lexists(repo_root / n))
+        check_opt(
+            not held_state,
+            f"The checkout already holds run state, likely from another in-place run: {held_state}; "
+            "move those files aside or omit --in-place to use an isolated worktree",
+        )
         start_ref = run_git_cmd(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
         if start_ref == "HEAD":
             start_ref = run_git_cmd(repo_root, "rev-parse", "HEAD")
         recovery = f"git -C \"{repo_root}\" checkout {start_ref} && git -C \"{repo_root}\" branch -D {branch}"
-        # Run-state files this run creates are ignored only on the experiment branch. After checking
-        # out the original ref they show up as untracked and the clean-tree check stops the retry.
-        state_before = {n for n in GITIGNORE_LINES if not n.endswith("/") and os.path.lexists(repo_root / n)}
         # -B would silently move an existing branch and orphan an earlier experiment's commits.
         existing = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
@@ -641,7 +646,6 @@ def init_optimization(
                 handle.write(("\n" if existing_ex and existing_ex[-1].strip() else "") + ".ratchet/\n")
         run_git_cmd(repo_root, "worktree", "add", "-b", branch, str(wt_dir))
         recovery = f"git -C \"{repo_root}\" worktree remove --force \"{wt_dir}\" && git -C \"{repo_root}\" branch -D {branch}"
-        state_before = None
         work_dir = wt_dir
 
         src_eval = repo_root / eval_file
@@ -694,11 +698,11 @@ def init_optimization(
         # The worktree or branch now exists, so a retry with the same slug would stop at that check.
         reason = "Baseline Run 0 was interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
         steps = f"{reason}\nTo retry with the same --slug, first run: {recovery}"
-        if state_before is not None:
-            created = [
-                n for n in GITIGNORE_LINES
-                if not n.endswith("/") and n not in state_before and os.path.lexists(work_dir / n)
-            ]
+        if in_place:
+            # Run-state files this run created are ignored only on the experiment branch. After checking
+            # out the original ref they show up as untracked and the clean-tree check stops the retry.
+            # The checkout held none before init (checked above), so every one present is this run's.
+            created = [n for n in GITIGNORE_LINES if not n.endswith("/") and os.path.lexists(work_dir / n)]
             if created:
                 steps += (
                     f"\nThen move these files out of {work_dir}, which hold this failed run's state: "
@@ -957,13 +961,32 @@ def _handoff_checked(
     heldout_regressed = False
     if heldout_cmd:
         check_opt(not tracked_changes(work_dir), "Commit or discard tracked edits before the heldout check")
+        leftover = sorted(p for p in cfg.get("evaluator_outputs", []) if os.path.lexists(work_dir / p))
+        check_opt(
+            not leftover,
+            f"Files an earlier evaluation created are still in the worktree: {leftover}; "
+            "remove them before the heldout check so it cannot reuse them",
+        )
 
         def _heldout(label: str) -> float:
+            untracked_before = set(untracked_files(work_dir))
             res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
             mutated = tracked_changes(work_dir)
             if mutated:
                 run_git_cmd(work_dir, "reset", "--hard", "HEAD")
                 raise OptimizeError(f"Heldout command changed tracked files at {label}: {mutated}")
+            # A file left behind (a score cache, say) would be read again when the baseline is scored,
+            # so both heldout numbers could come from the winner. Record it so a retry stops too.
+            created = sorted(set(untracked_files(work_dir)) - untracked_before)
+            if created:
+                cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(created))
+                cfg_path = work_dir / ".scalar_config.json"
+                refuse_linked_write(cfg_path)
+                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                raise OptimizeError(
+                    f"Heldout command created untracked files at {label}: {created}; "
+                    "write them outside the repository or add them to .gitignore, then remove them"
+                )
             check_opt(
                 res.metric is not None,
                 f"Heldout evaluation at {label} failed or emitted no 'metric: <float>' line:\n{res.log_tail}",
