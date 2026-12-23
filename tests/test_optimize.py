@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -585,6 +586,52 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertEqual(self._head(work_dir), best)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "3.0\n")
 
+    def test_staged_evaluator_output_still_blocks_the_next_step(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "if float(first) > 1.5:\n    Path('target.extra').write_text('x', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "target-shaped output"], check=True)
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "crash")
+        # Staging hides the file from `git ls-files --others`, which the guard used to rely on.
+        subprocess.run(["git", "-C", str(work_dir), "add", "target.extra"], check=True)
+        (work_dir / "target.txt").write_text("3.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "target.extra"):
+            optimize.step_optimization(str(work_dir), "raise again")
+        self.assertEqual(self._head(work_dir), best)
+
+    def test_in_place_failed_baseline_recovery_lets_the_same_slug_retry(self) -> None:
+        start = subprocess.check_output(
+            ["git", "-C", str(self.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True
+        ).strip()
+        (self.repo / "eval.py").write_text("print('no metric here')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "silent eval"], check=True)
+        with self.assertRaises(optimize.OptimizeError) as ctx:
+            self._init(in_place=True)
+        message = str(ctx.exception)
+        command = message.split("first run: ", 1)[1].splitlines()[0]
+        subprocess.run(command, shell=True, check=True, capture_output=True)
+        self.assertIn("which hold this failed run's state: ", message)
+        leftovers = message.split("which hold this failed run's state: ", 1)[1].splitlines()[0].split(", ")
+        self.assertIn(".eval.sha256", leftovers)
+        aside = Path(self.tmp.name) / "aside"
+        aside.mkdir()
+        for name in leftovers:
+            shutil.move(str(self.repo / name), str(aside / name))
+        self.assertEqual(
+            subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip(),
+            start,
+        )
+        os.chmod(self.repo / "eval.py", 0o644)
+        (self.repo / "eval.py").write_text(EVAL_PY, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "working eval"], check=True)
+        work_dir = self._init(in_place=True)
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["baseline_metric"], 1.0)
+
     def test_scope_rejection_after_an_outside_commit_restores_the_recorded_best_commit(self) -> None:
         work_dir = self._init()
         best = self._head(work_dir)
@@ -649,10 +696,45 @@ class RatchetOptimizeTests(unittest.TestCase):
         ]
         with mock.patch.object(optimize, "run_eval_seeds", return_value=runs):
             result = optimize.step_optimization(str(work_dir), "huge spread")
-        self.assertIn(result["status"], ("keep", "discard", "crash"), result)
+        # The spread is as wide as the mean, so the candidate sits inside the noise band.
+        self.assertEqual(result["status"], "discard", result)
+        self.assertEqual(result["reason"], "no_gain", result)
+        self.assertEqual(self._head(work_dir), best)
+
+    def test_step_keeps_a_finite_gain_whose_percentage_overflows(self) -> None:
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        runs = [
+            optimize.ScalarEvalResult(metric=1.7e308, secondary="", duration_ms=1, exit_code=0, timed_out=False, log_tail="")
+            for _ in range(2)
+        ]
+        with mock.patch.object(optimize, "run_eval_seeds", return_value=runs):
+            result = optimize.step_optimization(str(work_dir), "huge but finite gain")
+        self.assertEqual(result["status"], "keep", result)
+        self.assertEqual(result["reason"], "metric_gain", result)
+
+    def test_interrupted_baseline_explains_how_to_retry_with_the_same_slug(self) -> None:
+        with mock.patch.object(optimize, "run_eval_seeds", side_effect=KeyboardInterrupt):
+            with self.assertRaises(optimize.OptimizeError) as ctx:
+                self._init()
+        message = str(ctx.exception)
+        self.assertIn("interrupted", message)
+        command = message.split("first run: ", 1)[1].splitlines()[0]
+        subprocess.run(command, shell=True, check=True, capture_output=True)
+        work_dir = self._init()
         cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
-        self.assertEqual(self._head(work_dir), cfg["best_commit"])
-        self.assertTrue(cfg["best_commit"] == best or result["status"] == "keep")
+        self.assertEqual(cfg["baseline_metric"], 1.0)
+
+    def test_in_place_init_refuses_a_hard_linked_run_state_file(self) -> None:
+        (self.repo / ".gitignore").write_text("results.tsv\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "ignore results"], check=True)
+        outside = Path(self.tmp.name) / "shared.txt"
+        outside.write_text("keep me\n", encoding="utf-8")
+        os.link(outside, self.repo / "results.tsv")
+        with self.assertRaisesRegex(optimize.OptimizeError, "hard link"):
+            self._init(in_place=True)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep me\n")
 
     def test_failed_promotion_prerequisite_removes_an_earlier_promotion_plan(self) -> None:
         cmd = self._commit_heldout_reversed()

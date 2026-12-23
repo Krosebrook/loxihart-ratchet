@@ -207,9 +207,20 @@ def sanitize_tsv_text(text: str) -> str:
     return " ".join(cleaned.split())[:140]
 
 
-def refuse_symlink_write(path: Path) -> None:
-    """Writing through a symlink would change whatever file it points at, possibly outside the repo."""
-    check_opt(not path.is_symlink(), f"{path} is a symlink; refusing to write run state through it")
+def linked_path_problem(path: Path) -> str | None:
+    """Writing through a symlink or into a hard-linked file changes another file, possibly outside the repo."""
+    if path.is_symlink():
+        return f"{path} is a symlink"
+    try:
+        links = path.lstat().st_nlink
+    except FileNotFoundError:
+        return None
+    return f"{path} is a hard link shared with another file" if links > 1 else None
+
+
+def refuse_linked_write(path: Path) -> None:
+    problem = linked_path_problem(path)
+    check_opt(problem is None, f"{problem}; refusing to write run state through it")
 
 
 def aggregate_metrics(metrics: list[float]) -> tuple[float, float]:
@@ -307,7 +318,7 @@ def run_eval_once(
     duration_ms = int((time.monotonic() - started) * 1000)
     raw = out_txt or ""
     if write_run_log:
-        refuse_symlink_write(work_dir / "run.log")
+        refuse_linked_write(work_dir / "run.log")
         (work_dir / "run.log").write_text(raw, encoding="utf-8")
     tail = "\n".join(raw.splitlines()[-50:])
 
@@ -477,7 +488,7 @@ def enforce_target_scope(
 
 
 def append_tsv_row(tsv_path: Path, commit_sha: str, metric: float, ms: int, status: str, desc: str) -> None:
-    refuse_symlink_write(tsv_path)
+    refuse_linked_write(tsv_path)
     if not tsv_path.is_file():
         tsv_path.write_text("commit\tmetric\tduration_ms\tstatus\tdescription\n", encoding="utf-8")
     line = f"{commit_sha[:7]}\t{metric:.6f}\t{ms}ms\t{status}\t{sanitize_tsv_text(desc)}\n"
@@ -587,13 +598,20 @@ def init_optimization(
     if in_place:
         dirty = run_git_cmd(repo_root, "status", "--porcelain")
         check_opt(not dirty, "Refusing --in-place on a dirty working tree; omit --in-place to use an isolated worktree")
-        # Ignored files pass the clean-tree check, so an ignored run-state symlink would be written through.
-        linked_state = sorted(n for n in GITIGNORE_LINES if not n.endswith("/") and (repo_root / n).is_symlink())
-        check_opt(not linked_state, f"Run-state paths in the checkout are symlinks; refusing to write through them: {linked_state}")
+        # Ignored files pass the clean-tree check, so an ignored run-state link would be written through.
+        linked_state = sorted(
+            problem
+            for n in GITIGNORE_LINES
+            if not n.endswith("/") and (problem := linked_path_problem(repo_root / n)) is not None
+        )
+        check_opt(not linked_state, f"Run-state paths in the checkout are links; refusing to write through them: {linked_state}")
         start_ref = run_git_cmd(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
         if start_ref == "HEAD":
             start_ref = run_git_cmd(repo_root, "rev-parse", "HEAD")
         recovery = f"git -C \"{repo_root}\" checkout {start_ref} && git -C \"{repo_root}\" branch -D {branch}"
+        # Run-state files this run creates are ignored only on the experiment branch. After checking
+        # out the original ref they show up as untracked and the clean-tree check stops the retry.
+        state_before = {n for n in GITIGNORE_LINES if not n.endswith("/") and os.path.lexists(repo_root / n)}
         # -B would silently move an existing branch and orphan an earlier experiment's commits.
         existing = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
@@ -621,6 +639,7 @@ def init_optimization(
                 handle.write(("\n" if existing_ex and existing_ex[-1].strip() else "") + ".ratchet/\n")
         run_git_cmd(repo_root, "worktree", "add", "-b", branch, str(wt_dir))
         recovery = f"git -C \"{repo_root}\" worktree remove --force \"{wt_dir}\" && git -C \"{repo_root}\" branch -D {branch}"
+        state_before = None
         work_dir = wt_dir
 
         src_eval = repo_root / eval_file
@@ -638,7 +657,7 @@ def init_optimization(
         git_commit(work_dir, "chore(ratchet): lock autoresearch baseline scaffold")
 
     eval_digest = sha256_file(eval_path)
-    refuse_symlink_write(work_dir / ".eval.sha256")
+    refuse_linked_write(work_dir / ".eval.sha256")
     (work_dir / ".eval.sha256").write_text(f"{eval_digest}  {eval_file}\n", encoding="utf-8")
     if os.name != "nt":
         try:
@@ -669,9 +688,21 @@ def init_optimization(
         )
         baseline_mean, _ = aggregate_metrics([float(r.metric) for r in baseline_runs])
         check_opt(math.isfinite(baseline_mean), "Baseline Run 0 metrics average to a non-finite value")
-    except OptimizeError as exc:
+    except (OptimizeError, KeyboardInterrupt) as exc:
         # The worktree or branch now exists, so a retry with the same slug would stop at that check.
-        raise OptimizeError(f"{exc}\nTo retry with the same --slug, first run: {recovery}") from exc
+        reason = "Baseline Run 0 was interrupted" if isinstance(exc, KeyboardInterrupt) else str(exc)
+        steps = f"{reason}\nTo retry with the same --slug, first run: {recovery}"
+        if state_before is not None:
+            created = [
+                n for n in GITIGNORE_LINES
+                if not n.endswith("/") and n not in state_before and os.path.lexists(work_dir / n)
+            ]
+            if created:
+                steps += (
+                    f"\nThen move these files out of {work_dir}, which hold this failed run's state: "
+                    + ", ".join(created)
+                )
+        raise OptimizeError(steps) from exc
     baseline = ScalarEvalResult(
         metric=baseline_mean,
         secondary=baseline_runs[0].secondary,
@@ -705,7 +736,7 @@ def init_optimization(
         "consecutive_discards": 0,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    refuse_symlink_write(work_dir / ".scalar_config.json")
+    refuse_linked_write(work_dir / ".scalar_config.json")
     (work_dir / ".scalar_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     append_tsv_row(work_dir / "results.tsv", base_commit, float(baseline.metric), baseline.duration_ms, "keep", "baseline")
     return {
@@ -736,12 +767,16 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     # whole candidate away, so stop before committing and leave the edits in place.
     # Files an earlier evaluation created are blocked even when they match the target glob, so
     # evaluator output can never be staged and kept as part of a candidate.
+    # Check them by path, not only as untracked files: staging one would hide it from ls-files --others.
+    # lexists also catches a dangling symlink left at a recorded path.
     evaluator_outputs = set(cfg.get("evaluator_outputs", []))
-    stray = [
-        p
-        for p in untracked_files(work_dir)
-        if p in evaluator_outputs or not matches_target_glob(p, str(cfg["target_glob"]))
-    ]
+    leftover_outputs = sorted(p for p in evaluator_outputs if os.path.lexists(work_dir / p))
+    check_opt(
+        not leftover_outputs,
+        f"Files an earlier evaluation created are still in the worktree: {leftover_outputs}; "
+        "remove them (and unstage them if staged), then run step again",
+    )
+    stray = [p for p in untracked_files(work_dir) if not matches_target_glob(p, str(cfg["target_glob"]))]
     check_opt(
         not stray,
         f"Untracked files outside '{cfg['target_glob']}' would be staged into the candidate: {stray}; "
@@ -782,7 +817,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
             cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(created))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, runs[0].duration_ms, "crash", clean_hyp)
-        refuse_symlink_write(cfg_path)
+        refuse_linked_write(cfg_path)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return {
             "round": cfg["rounds_run"],
@@ -800,7 +835,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, failed.duration_ms, "crash", clean_hyp)
-        refuse_symlink_write(cfg_path)
+        refuse_linked_write(cfg_path)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return {
             "round": cfg["rounds_run"],
@@ -821,12 +856,13 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     best = float(cfg["best_metric"])
     direction = str(cfg["direction"])
     gain_pct = relative_improvement_pct(mean_metric, best, direction)
-    if not all(math.isfinite(v) for v in (mean_metric, std_dev, gain_pct)):
-        # Finite seeds can still compare to an infinite gain; never keep or leave HEAD on an unscored candidate.
+    # A huge but finite gain can overflow to +/-inf as a percentage; that still compares correctly and
+    # cannot trigger the bloat check. Only a non-finite score or spread leaves the candidate unscored.
+    if not all(math.isfinite(v) for v in (mean_metric, std_dev)) or math.isnan(gain_pct):
         run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, mean_ms, "crash", clean_hyp)
-        refuse_symlink_write(cfg_path)
+        refuse_linked_write(cfg_path)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return {
             "round": cfg["rounds_run"],
@@ -858,7 +894,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
 
     verify_eval_integrity(work_dir, cfg)
     append_tsv_row(work_dir / "results.tsv", cand_sha, mean_metric, mean_ms, status, clean_hyp)
-    refuse_symlink_write(cfg_path)
+    refuse_linked_write(cfg_path)
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     return {
@@ -964,7 +1000,7 @@ def _handoff_checked(
         "- Start a fresh cache-warm session with immutable program.md + eval.py prefix.",
     ]
     handoff_path = work_dir / "HANDOFF.md"
-    refuse_symlink_write(handoff_path)
+    refuse_linked_write(handoff_path)
     handoff_path.write_text("\n".join(lines[:15]) + "\n", encoding="utf-8")
 
     result: dict[str, Any] = {
@@ -1021,7 +1057,7 @@ def _handoff_checked(
         }
         if not ui_target:
             pawl_plan["ui_skip_reason"] = f"Scalar optimization scoped strictly to non-UI target pattern {cfg['target_glob']}."
-        refuse_symlink_write(plan_path)
+        refuse_linked_write(plan_path)
         plan_path.write_text(json.dumps(pawl_plan, indent=2) + "\n", encoding="utf-8")
         result["pawl_plan_path"] = str(plan_path)
     return result
