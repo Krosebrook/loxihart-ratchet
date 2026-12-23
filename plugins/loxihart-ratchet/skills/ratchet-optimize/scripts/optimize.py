@@ -63,6 +63,20 @@ def run_git_cmd(cwd: Path, *args: str) -> str:
         raise OptimizeError(f"Git command failed ({' '.join(args)}): {err or exc.returncode}") from exc
 
 
+def git_diff_z(cwd: Path, *args: str) -> list[str]:
+    """Run `git diff -z ...` and return NUL-separated fields as literal paths.
+
+    Newline output quotes non-ASCII and unusual names (core.quotePath), so a
+    legitimate target like `targ\u00e9.txt` would read back as `"targ\\303\\251.txt"`.
+    """
+    try:
+        out = subprocess.check_output(["git", "-C", str(cwd), "diff", "-z", *args], stderr=subprocess.PIPE)
+    except subprocess.CalledProcessError as exc:
+        err = exc.stderr.decode("utf-8", errors="replace").strip()
+        raise OptimizeError(f"Git command failed (diff -z {' '.join(args)}): {err or exc.returncode}") from exc
+    return [os.fsdecode(field) for field in out.split(b"\0") if field]
+
+
 def git_commit(cwd: Path, message: str) -> None:
     has_email = subprocess.run(
         ["git", "-C", str(cwd), "config", "user.email"],
@@ -283,13 +297,9 @@ def matches_target_glob(rel_path: str, target_glob: str) -> bool:
 
 
 def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | None = None) -> tuple[int, int]:
-    changed = [
-        ln.strip()
-        # --no-renames lists both sides of a rename, so moving a non-target file
-        # into a target-matching name still counts as touching the non-target path.
-        for ln in run_git_cmd(work_dir, "diff", "--name-only", "--no-renames", "HEAD~1").splitlines()
-        if ln.strip()
-    ]
+    # --no-renames lists both sides of a rename, so moving a non-target file
+    # into a target-matching name still counts as touching the non-target path.
+    changed = git_diff_z(work_dir, "--name-only", "--no-renames", "HEAD~1")
     check_opt(bool(changed), "Candidate commit contains zero changed files")
     outside = [p for p in changed if not matches_target_glob(p, target_glob)]
     if outside:
@@ -299,26 +309,24 @@ def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | No
     if base_commit:
         # Commits made outside step (base..HEAD~1) never pass through the per-step check above.
         drift = [
-            ln.strip()
-            for ln in run_git_cmd(work_dir, "diff", "--name-only", "--no-renames", f"{base_commit}..HEAD").splitlines()
-            if ln.strip() and not matches_target_glob(ln.strip(), target_glob)
+            p
+            for p in git_diff_z(work_dir, "--name-only", "--no-renames", f"{base_commit}..HEAD")
+            if not matches_target_glob(p, target_glob)
         ]
         if drift:
             run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
             raise OptimizeError(f"Anti-cheat revert: paths outside '{target_glob}' changed since the base commit: {drift}")
 
     # A target replaced by a symlink lets the evaluator read a non-target file through it.
-    linked = [
-        row.split("\t", 1)[1]
-        for row in run_git_cmd(work_dir, "diff", "--raw", "--no-renames", "HEAD~1").splitlines()
-        if "\t" in row and row.split()[1] == "120000"
-    ]
+    raw = git_diff_z(work_dir, "--raw", "--no-renames", "HEAD~1")
+    # -z --raw emits ":<old mode> <new mode> <old sha> <new sha> <status>" then the path.
+    linked = [raw[i + 1] for i in range(0, len(raw) - 1, 2) if raw[i].split()[1] == "120000"]
     if linked:
         run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
         raise OptimizeError(f"Anti-cheat revert: target paths replaced by symlinks: {linked}")
 
     added, deleted = 0, 0
-    for row in run_git_cmd(work_dir, "diff", "--numstat", "--no-renames", "HEAD~1").splitlines():
+    for row in git_diff_z(work_dir, "--numstat", "--no-renames", "HEAD~1"):
         parts = row.split("\t")
         if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
             added += int(parts[0])
@@ -612,6 +620,14 @@ def handoff_optimization(
     check_opt(cfg_path.is_file(), f"Missing .scalar_config.json in {work_dir}; run init first")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     verify_eval_integrity(work_dir, cfg)
+    if heldout_cmd or emit_pawl_plan:
+        # Heldout is scored at HEAD and the plan promotes best_commit, so the two must be the same commit.
+        head = run_git_cmd(work_dir, "rev-parse", "HEAD")
+        check_opt(
+            head == cfg["best_commit"],
+            f"Worktree HEAD {head[:12]} is not the recorded best commit {str(cfg['best_commit'])[:12]}; "
+            "check out the best commit before a heldout or promotion handoff",
+        )
 
     heldout_metric: float | None = None
     heldout_base: float | None = None
@@ -685,9 +701,15 @@ def handoff_optimization(
         "diff_stat": diff_stat,
     }
 
-    if emit_pawl_plan and heldout_regressed:
-        # Overfit: the heldout score got worse than the baseline, so this winner is not promoted.
-        result["pawl_plan_skipped"] = "heldout regressed against the baseline; pick an earlier keep from results.tsv"
+    plan_path = work_dir / "pawl-plan.json"
+    if heldout_regressed:
+        # Overfit: the heldout score got worse than the baseline, so this winner is not promoted,
+        # and a plan left by an earlier handoff must not survive to be consumed downstream.
+        if plan_path.exists():
+            plan_path.unlink()
+            result["pawl_plan_removed"] = str(plan_path)
+        if emit_pawl_plan:
+            result["pawl_plan_skipped"] = "heldout regressed against the baseline; pick an earlier keep from results.tsv"
     elif emit_pawl_plan:
         ui_exts = (".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte")
         target_files = [
@@ -715,7 +737,6 @@ def handoff_optimization(
         }
         if not ui_target:
             pawl_plan["ui_skip_reason"] = f"Scalar optimization scoped strictly to non-UI target pattern {cfg['target_glob']}."
-        plan_path = work_dir / "pawl-plan.json"
         plan_path.write_text(json.dumps(pawl_plan, indent=2) + "\n", encoding="utf-8")
         result["pawl_plan_path"] = str(plan_path)
     return result

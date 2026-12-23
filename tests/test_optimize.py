@@ -248,5 +248,55 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertNotIn("pawl_plan_path", result)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "5.0\n")
 
+    def _commit_heldout_reversed(self) -> str:
+        # Heldout prints 10 minus the target: improving the target makes heldout worse.
+        (self.repo / "heldout.py").write_text(
+            "from pathlib import Path\n"
+            "t = float(Path('target.txt').read_text().split()[0])\n"
+            "print(f'metric: {10.0 - t}')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "heldout.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "heldout"], check=True)
+        return f'"{Path(sys.executable).as_posix()}" heldout.py'
+
+    def test_regressed_heldout_removes_an_earlier_promotion_plan(self) -> None:
+        cmd = self._commit_heldout_reversed()
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        first = optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        self.assertTrue((work_dir / "pawl-plan.json").is_file(), first)
+        second = optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertTrue(second["heldout_regressed"])
+        self.assertFalse((work_dir / "pawl-plan.json").exists(), "stale promotion plan survived a heldout regression")
+
+    def test_handoff_refuses_when_head_is_not_the_recorded_best_commit(self) -> None:
+        cmd = self._commit_heldout_reversed()
+        work_dir = self._init()
+        base = self._head(work_dir)
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        subprocess.run(["git", "-C", str(work_dir), "checkout", "-q", "--detach", base], check=True)
+        with self.assertRaises(optimize.OptimizeError) as ctx:
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertIn("best commit", str(ctx.exception))
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
+    def test_non_ascii_target_name_is_not_treated_as_out_of_scope(self) -> None:
+        name = "targ\u00e9.txt"
+        (self.repo / name).write_text("1.0\n", encoding="utf-8")
+        (self.repo / "eval_u.py").write_text(
+            "from pathlib import Path\n"
+            f"print(f'metric: {{float(Path({name!r}).read_text(encoding=\"utf-8\").split()[0])}}')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "unicode target"], check=True)
+        work_dir = self._init(target_glob="targ\u00e9.*", eval_file="eval_u.py")
+        (work_dir / name).write_text("2.0\n", encoding="utf-8")
+        result = optimize.step_optimization(str(work_dir), "raise the accented target")
+        self.assertEqual(result["status"], "keep", result)
+
 if __name__ == "__main__":
     unittest.main()

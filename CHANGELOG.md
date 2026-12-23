@@ -8,6 +8,7 @@
 - Anti-cheat hardening from review: symlinked targets, evaluator edits committed outside `step`, evaluator-time writes to tracked files and non-finite metrics are all rejected; the evaluator is checked against the baseline commit, not only the writable lock file.
 - Baseline Run 0 uses the same seeds as candidates; `best_metric` always records the kept commit's own score; timeouts kill evaluator child processes; the evaluator keeps its execute bit; paths with spaces work in the default command.
 - `handoff --heldout-cmd` scores the heldout command on the baseline too and writes no `pawl-plan.json` when heldout regresses; the plan's `ui` flag follows the actual target files.
+- Second review round: scope checks read Git paths NUL-delimited, so non-ASCII target names are no longer reverted as out of scope; a heldout regression deletes any plan left by an earlier handoff; heldout and promotion handoffs run only at the recorded best commit.
 
 ## 1.0.0 (2026-12-10)
 
