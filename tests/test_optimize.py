@@ -322,6 +322,50 @@ class RatchetOptimizeTests(unittest.TestCase):
             optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
         self.assertFalse((work_dir / "pawl-plan.json").exists())
 
+    def _commit_heldout(self, source: str, extra: dict[str, str] | None = None) -> str:
+        (self.repo / "heldout.py").write_text(source, encoding="utf-8")
+        for name, text in (extra or {}).items():
+            (self.repo / name).write_text(text, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "heldout"], check=True)
+        return f'"{Path(sys.executable).as_posix()}" heldout.py'
+
+    def test_heldout_cache_in_an_ignored_folder_is_refused(self) -> None:
+        cmd = self._commit_heldout(
+            "from pathlib import Path\n"
+            "cache = Path('heldout-cache/score.txt')\n"
+            "if not cache.exists():\n"
+            "    cache.parent.mkdir(exist_ok=True)\n"
+            "    cache.write_text(str(10.0 - float(Path('target.txt').read_text().split()[0])))\n"
+            "print(f'metric: {float(cache.read_text())}')\n",
+            {".gitignore": "heldout-cache/\n"},
+        )
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        with self.assertRaisesRegex(optimize.OptimizeError, "heldout-cache/score.txt"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
+    def test_heldout_cache_left_by_a_run_that_rewrote_tracked_files_is_recorded(self) -> None:
+        # The first run writes a cache and rewrites notes.md; a retry would read the cache and pass.
+        cmd = self._commit_heldout(
+            "from pathlib import Path\n"
+            "cache = Path('heldout-score.txt')\n"
+            "if not cache.exists():\n"
+            "    cache.write_text(str(10.0 - float(Path('target.txt').read_text().split()[0])))\n"
+            "    Path('notes.md').write_text('rewritten\\n')\n"
+            "print(f'metric: {float(cache.read_text())}')\n"
+        )
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        with self.assertRaisesRegex(optimize.OptimizeError, "changed tracked files"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "heldout-score.txt"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
     def test_in_place_init_refuses_a_checkout_that_already_holds_run_state(self) -> None:
         first = self._init(in_place=True)
         cfg_before = (first / ".scalar_config.json").read_text(encoding="utf-8")

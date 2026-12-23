@@ -94,6 +94,21 @@ def untracked_files(work_dir: Path) -> list[str]:
     return git_z(work_dir, "ls-files", "-z", "--others", "--exclude-standard")
 
 
+def nontracked_files(work_dir: Path) -> list[str]:
+    """Untracked paths including ignored ones, minus run state and Python bytecode caches.
+
+    A heldout command can keep a cache in an ignored folder, so `untracked_files` alone cannot see it.
+    """
+    state = {n for n in GITIGNORE_LINES if not n.endswith("/")}
+    paths = []
+    for path in git_z(work_dir, "ls-files", "-z", "--others"):
+        parts = path.split("/")
+        if parts[0] == ".ratchet" or path in state or "__pycache__" in parts or path.endswith(".pyc"):
+            continue
+        paths.append(path)
+    return paths
+
+
 def run_git_cmd(cwd: Path, *args: str) -> str:
     try:
         out = subprocess.check_output(["git", "-C", str(cwd), *args], stderr=subprocess.PIPE, env=clean_git_env())
@@ -1002,23 +1017,25 @@ def _handoff_checked(
         )
 
         def _heldout(label: str) -> float:
-            untracked_before = set(untracked_files(work_dir))
+            before = set(nontracked_files(work_dir))
             res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
-            mutated = tracked_changes(work_dir)
-            if mutated:
-                run_git_cmd(work_dir, "reset", "--hard", "HEAD")
-                raise OptimizeError(f"Heldout command changed tracked files at {label}: {mutated}")
-            # A file left behind (a score cache, say) would be read again when the baseline is scored,
-            # so both heldout numbers could come from the winner. Record it so a retry stops too.
-            created = sorted(set(untracked_files(work_dir)) - untracked_before)
+            # A file left behind (a score cache, say, even in an ignored folder) would be read again when
+            # the baseline is scored, so both heldout numbers could come from the winner. Record it before
+            # any other refusal, so a retry stops too.
+            created = sorted(set(nontracked_files(work_dir)) - before)
             if created:
                 cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(created))
                 cfg_path = work_dir / ".scalar_config.json"
                 refuse_linked_write(cfg_path)
                 cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+            mutated = tracked_changes(work_dir)
+            if mutated:
+                run_git_cmd(work_dir, "reset", "--hard", "HEAD")
+                raise OptimizeError(f"Heldout command changed tracked files at {label}: {mutated}")
+            if created:
                 raise OptimizeError(
-                    f"Heldout command created untracked files at {label}: {created}; "
-                    "write them outside the repository or add them to .gitignore, then remove them"
+                    f"Heldout command created files at {label}: {created}; "
+                    "have it write them outside the repository (ignored files count too), then remove them"
                 )
             check_opt(
                 res.metric is not None,
