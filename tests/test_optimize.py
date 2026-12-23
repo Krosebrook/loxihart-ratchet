@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -344,6 +345,48 @@ class RatchetOptimizeTests(unittest.TestCase):
         (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
         self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
         with self.assertRaisesRegex(optimize.OptimizeError, "heldout-cache/score.txt"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
+    def _assert_heldout_cache_refused(self, cache_path: str) -> None:
+        cmd = self._commit_heldout(
+            "from pathlib import Path\n"
+            f"cache = Path('{cache_path}')\n"
+            "if not cache.exists():\n"
+            "    cache.parent.mkdir(exist_ok=True)\n"
+            "    cache.write_text(str(10.0 - float(Path('target.txt').read_text().split()[0])))\n"
+            "print(f'metric: {float(cache.read_text())}')\n"
+        )
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        with self.assertRaisesRegex(optimize.OptimizeError, re.escape(cache_path)):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
+    def test_heldout_cache_in_a_pycache_folder_is_refused(self) -> None:
+        # Only bytecode is skipped there; a score file beside it is heldout output.
+        self._assert_heldout_cache_refused("__pycache__/score.txt")
+
+    def test_heldout_cache_under_the_ratchet_folder_is_refused(self) -> None:
+        # Only .ratchet/worktrees/ (an in-place run's worktrees) is skipped.
+        self._assert_heldout_cache_refused(".ratchet/score.txt")
+
+    def test_interrupted_heldout_records_the_cache_it_left(self) -> None:
+        # Interrupted after writing its cache: the retry must refuse the cache, not read it on both sides.
+        cmd = self._commit_heldout("print('metric: 1.0')\n")
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+
+        def interrupted(cwd, *args, **kwargs):
+            (Path(cwd) / "heldout-score.txt").write_text("5.0\n", encoding="utf-8")
+            raise KeyboardInterrupt
+
+        with mock.patch.object(optimize, "run_eval_once", side_effect=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "heldout-score.txt"):
             optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
         self.assertFalse((work_dir / "pawl-plan.json").exists())
 

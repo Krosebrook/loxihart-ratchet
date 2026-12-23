@@ -95,15 +95,15 @@ def untracked_files(work_dir: Path) -> list[str]:
 
 
 def nontracked_files(work_dir: Path) -> list[str]:
-    """Untracked paths including ignored ones, minus run state and Python bytecode caches.
+    """Untracked paths including ignored ones, minus run state, worktrees and Python bytecode.
 
     A heldout command can keep a cache in an ignored folder, so `untracked_files` alone cannot see it.
+    Skips are kept narrow: any other file under `.ratchet/` or `__pycache__/` could be a score cache.
     """
     state = {n for n in GITIGNORE_LINES if not n.endswith("/")}
     paths = []
     for path in git_z(work_dir, "ls-files", "-z", "--others"):
-        parts = path.split("/")
-        if parts[0] == ".ratchet" or path in state or "__pycache__" in parts or path.endswith(".pyc"):
+        if path.startswith(".ratchet/worktrees/") or path in state or path.endswith(".pyc"):
             continue
         paths.append(path)
     return paths
@@ -1062,16 +1062,31 @@ def _handoff_checked(
 
         def _heldout(label: str) -> float:
             before = set(nontracked_files(work_dir))
-            res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
-            # A file left behind (a score cache, say, even in an ignored folder) would be read again when
-            # the baseline is scored, so both heldout numbers could come from the winner. Record it before
-            # any other refusal, so a retry stops too.
-            created = sorted(set(nontracked_files(work_dir)) - before)
-            if created:
-                cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(created))
-                cfg_path = work_dir / ".scalar_config.json"
-                refuse_linked_write(cfg_path)
-                cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+
+            def record_created() -> list[str]:
+                # A file left behind (a score cache, say, even in an ignored folder) would be read again
+                # when the baseline is scored, so both heldout numbers could come from the winner. Record
+                # it before any other refusal, so a retry stops too.
+                new_files = sorted(set(nontracked_files(work_dir)) - before)
+                if new_files:
+                    cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(new_files))
+                    cfg_path = work_dir / ".scalar_config.json"
+                    refuse_linked_write(cfg_path)
+                    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+                return new_files
+
+            try:
+                res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
+            except BaseException as exc:
+                # An interrupted or failed run can leave its cache too. Record it, but keep the original
+                # error: a failure while recording is attached as context, not raised in its place.
+                try:
+                    record_created()
+                except Exception as record_exc:  # noqa: BLE001
+                    if hasattr(exc, "add_note"):  # Python 3.11+
+                        exc.add_note(f"Could not record heldout output files: {record_exc}")
+                raise
+            created = record_created()
             mutated = tracked_changes(work_dir)
             if mutated:
                 run_git_cmd(work_dir, "reset", "--hard", "HEAD")
