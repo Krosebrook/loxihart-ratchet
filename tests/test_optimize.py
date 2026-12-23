@@ -26,6 +26,12 @@ EVAL_PY = (
 
 class RatchetOptimizeTests(unittest.TestCase):
     def setUp(self) -> None:
+        # Inherited GIT_DIR / GIT_WORK_TREE would point the fixture's git calls at another repository.
+        env_patch = mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        for name in optimize.GIT_LOCATION_VARS:
+            os.environ.pop(name, None)
         self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.repo = (Path(self.tmp.name) / "opt-repo").resolve()
         self.repo.mkdir()
@@ -403,6 +409,30 @@ class RatchetOptimizeTests(unittest.TestCase):
         with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
             self._init(target_glob="targets/*.txt")
 
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_init_refuses_wildcard_folder_glob_that_reaches_a_symlinked_folder(self) -> None:
+        outside = Path(self.tmp.name) / "outside-dir"
+        outside.mkdir()
+        (outside / "target.txt").write_text("1.0\n", encoding="utf-8")
+        os.symlink(str(outside), self.repo / "targets")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "symlinked folder"], check=True)
+        for i, glob in enumerate(("t*/*.txt", "*/target.txt", "[t]argets/*.txt", "*.txt")):
+            with self.subTest(glob=glob):
+                with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+                    self._init(slug=f"wild{i}", target_glob=glob)
+
+    def test_init_allows_glob_that_cannot_reach_a_symlinked_folder(self) -> None:
+        if os.name == "nt":
+            self.skipTest("symlinks need extra privileges on Windows")
+        outside = Path(self.tmp.name) / "outside-dir"
+        outside.mkdir()
+        os.symlink(str(outside), self.repo / "vendor")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "unrelated symlink"], check=True)
+        work_dir = self._init(target_glob="target.*")
+        self.assertTrue((work_dir / ".scalar_config.json").is_file())
+
     @unittest.skipIf(os.name == "nt", "process-group kill is POSIX-specific")
     def test_interrupted_evaluation_kills_the_evaluator(self) -> None:
         work_dir = self._init()
@@ -440,6 +470,19 @@ class RatchetOptimizeTests(unittest.TestCase):
                 optimize.step_optimization(str(work_dir), "interrupted")
         self.assertEqual(self._head(work_dir), best)
         # The candidate edit is kept as an uncommitted change so the next step can retry it.
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
+
+    def test_interrupted_step_after_an_outside_commit_restores_the_recorded_best_commit(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        # A target-only commit made outside step sits between the champion and the candidate.
+        (work_dir / "target.txt").write_text("1.5\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-qam", "manual target edit"], check=True)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with mock.patch.object(optimize, "run_eval_seeds", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                optimize.step_optimization(str(work_dir), "interrupted")
+        self.assertEqual(self._head(work_dir), best)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
 
     def test_handoff_marks_svg_target_as_ui(self) -> None:

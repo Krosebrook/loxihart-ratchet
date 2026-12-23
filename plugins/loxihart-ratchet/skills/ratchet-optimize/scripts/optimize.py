@@ -336,6 +336,61 @@ def matches_target_glob(rel_path: str, target_glob: str) -> bool:
     return fnmatch.fnmatchcase(norm_path, norm_glob)
 
 
+def glob_can_match_under(folder: str, target_glob: str) -> bool:
+    """True when some path inside ``folder`` could match ``target_glob`` (fnmatch rules, so ``*`` crosses ``/``)."""
+    glob = target_glob.replace("\\", "/")
+    # Split the glob into "*" and single-character matchers, the way fnmatch reads it.
+    tokens: list[str | re.Pattern[str]] = []
+    i = 0
+    while i < len(glob):
+        ch = glob[i]
+        if ch == "*":
+            if not tokens or tokens[-1] != "*":
+                tokens.append("*")
+            i += 1
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < len(glob) and glob[j] == "!":
+                j += 1
+            if j < len(glob) and glob[j] == "]":
+                j += 1
+            while j < len(glob) and glob[j] != "]":
+                j += 1
+            if j < len(glob):
+                tokens.append(re.compile(fnmatch.translate(glob[i : j + 1])))
+                i = j + 1
+                continue
+        tokens.append(re.compile(fnmatch.translate(ch)))
+        i += 1
+
+    def closure(states: set[int]) -> set[int]:
+        out = set(states)
+        for s in sorted(states):
+            k = s
+            while k < len(tokens) and tokens[k] == "*":
+                k += 1
+                out.add(k)
+        return out
+
+    states = closure({0})
+    for ch in folder.replace("\\", "/").rstrip("/") + "/":
+        nxt: set[int] = set()
+        for s in states:
+            if s >= len(tokens):
+                continue
+            tok = tokens[s]
+            if tok == "*":
+                nxt.add(s)
+            elif tok.match(ch):
+                nxt.add(s + 1)
+        states = closure(nxt)
+        if not states:
+            return False
+    # Any glob tail that is still open can be completed by some file name.
+    return any(s < len(tokens) for s in states)
+
+
 def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | None = None) -> tuple[int, int]:
     # --no-renames lists both sides of a rename, so moving a non-target file
     # into a target-matching name still counts as touching the non-target path.
@@ -452,11 +507,9 @@ def init_optimization(
         not any(mode == "120000" and path == ".gitignore" for mode, path in tracked),
         "The project's .gitignore is a symlink; init would append ignore rules to the file it points at",
     )
-    # A symlinked folder on the glob's literal prefix sends target edits outside the repo, where git sees nothing.
-    glob_norm = target_glob.replace("\\", "/")
-    literal_prefix = re.split(r"[*?\[]", glob_norm, maxsplit=1)[0]
+    # A symlinked folder that the glob can reach into sends target edits outside the repo, where git sees nothing.
     linked_targets += sorted(
-        {path for mode, path in tracked if mode == "120000" and literal_prefix.startswith(path + "/")}
+        {path for mode, path in tracked if mode == "120000" and glob_can_match_under(path, target_glob)}
     )
     check_opt(not linked_targets, f"Target paths are symlinks, which the scope check cannot follow: {linked_targets}")
     # A symlinked evaluator would be hashed at its destination here but compared as a link blob later.
@@ -612,8 +665,9 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         runs = run_eval_seeds(work_dir, str(cfg["eval_cmd"]), int(cfg["timeout_sec"]), int(cfg.get("seeds", 1)))
     except BaseException:
         # Interrupted or failed before a verdict: put HEAD back on the recorded champion and keep
-        # the candidate's edits uncommitted, so the next step can evaluate them again.
-        run_git_cmd(work_dir, "reset", "--mixed", "-q", "HEAD~1")
+        # the candidate's edits uncommitted, so the next step can evaluate them again. HEAD~1 is not
+        # always the champion: a target-only commit made outside step can sit in between.
+        run_git_cmd(work_dir, "reset", "--mixed", "-q", str(cfg["best_commit"]))
         raise
     cfg["rounds_run"] = int(cfg["rounds_run"]) + 1
 
