@@ -585,6 +585,87 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertEqual(self._head(work_dir), best)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "3.0\n")
 
+    def test_scope_rejection_after_an_outside_commit_restores_the_recorded_best_commit(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "notes.md").write_text("drift\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-qam", "non-target drift"], check=True)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "changed since the base commit"):
+            optimize.step_optimization(str(work_dir), "raise beside drift")
+        self.assertEqual(self._head(work_dir), best)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_step_rejects_a_target_symlink_committed_outside_step(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        outside = Path(self.tmp.name) / "outside-metric.txt"
+        outside.write_text("9.0\n", encoding="utf-8")
+        (work_dir / "target.txt").unlink()
+        os.symlink(str(outside), work_dir / "target.txt")
+        subprocess.run(["git", "-C", str(work_dir), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-qm", "manual symlink"], check=True)
+        (work_dir / "target.md").write_text("new target\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            optimize.step_optimization(str(work_dir), "add a target beside the link")
+        self.assertEqual(self._head(work_dir), best)
+
+    def test_net_lines_are_measured_against_the_recorded_best_commit(self) -> None:
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("1.0\n" + "".join(f"pad {i}\n" for i in range(25)), encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-qam", "manual padding"], check=True)
+        (work_dir / "target.txt").write_text("1.0\n" + "".join(f"pad {i}\n" for i in range(24)), encoding="utf-8")
+        result = optimize.step_optimization(str(work_dir), "trim one line")
+        self.assertEqual(result["net_lines"], 24, result)
+        self.assertEqual(result["status"], "discard", result)
+
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_in_place_init_refuses_a_symlinked_run_state_file(self) -> None:
+        (self.repo / ".gitignore").write_text(".eval.sha256\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", ".gitignore"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "ignore lock"], check=True)
+        outside = Path(self.tmp.name) / "victim.txt"
+        outside.write_text("keep me\n", encoding="utf-8")
+        os.symlink(str(outside), self.repo / ".eval.sha256")
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            self._init(in_place=True)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "keep me\n")
+
+    def test_failed_baseline_explains_how_to_retry_with_the_same_slug(self) -> None:
+        (self.repo / "eval.py").write_text("print('no metric here')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "silent eval"], check=True)
+        with self.assertRaises(optimize.OptimizeError) as ctx:
+            self._init()
+        self.assertIn("worktree remove --force", str(ctx.exception))
+        self.assertIn("autoresearch/climb", str(ctx.exception))
+
+    def test_step_survives_metrics_whose_spread_overflows(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        runs = [
+            optimize.ScalarEvalResult(metric=m, secondary="", duration_ms=1, exit_code=0, timed_out=False, log_tail="")
+            for m in (0.0, 1e200)
+        ]
+        with mock.patch.object(optimize, "run_eval_seeds", return_value=runs):
+            result = optimize.step_optimization(str(work_dir), "huge spread")
+        self.assertIn(result["status"], ("keep", "discard", "crash"), result)
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(self._head(work_dir), cfg["best_commit"])
+        self.assertTrue(cfg["best_commit"] == best or result["status"] == "keep")
+
+    def test_failed_promotion_prerequisite_removes_an_earlier_promotion_plan(self) -> None:
+        cmd = self._commit_heldout_reversed()
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        self.assertTrue((work_dir / "pawl-plan.json").is_file())
+        (work_dir / "target.txt").write_text("6.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "Commit or discard"):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
     def test_handoff_marks_svg_target_as_ui(self) -> None:
         self._commit_paths("target.svg")
         work_dir = self._init()

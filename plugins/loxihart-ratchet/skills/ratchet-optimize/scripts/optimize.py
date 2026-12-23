@@ -207,6 +207,20 @@ def sanitize_tsv_text(text: str) -> str:
     return " ".join(cleaned.split())[:140]
 
 
+def refuse_symlink_write(path: Path) -> None:
+    """Writing through a symlink would change whatever file it points at, possibly outside the repo."""
+    check_opt(not path.is_symlink(), f"{path} is a symlink; refusing to write run state through it")
+
+
+def aggregate_metrics(metrics: list[float]) -> tuple[float, float]:
+    """Mean and population standard deviation, scaled so finite inputs cannot overflow."""
+    scale = max(abs(m) for m in metrics) or 1.0
+    scaled = [m / scale for m in metrics]
+    mean_scaled = sum(scaled) / len(scaled)
+    var_scaled = sum((x - mean_scaled) ** 2 for x in scaled) / len(scaled)
+    return mean_scaled * scale, math.sqrt(var_scaled) * scale
+
+
 def ensure_worktree_gitignore(work_dir: Path) -> bool:
     gi = work_dir / ".gitignore"
     # Appending through a symlink would write into whatever file it points at, possibly outside the repo.
@@ -293,6 +307,7 @@ def run_eval_once(
     duration_ms = int((time.monotonic() - started) * 1000)
     raw = out_txt or ""
     if write_run_log:
+        refuse_symlink_write(work_dir / "run.log")
         (work_dir / "run.log").write_text(raw, encoding="utf-8")
     tail = "\n".join(raw.splitlines()[-50:])
 
@@ -409,14 +424,18 @@ def glob_can_match_under(folder: str, target_glob: str) -> bool:
     return any(s < len(tokens) for s in states)
 
 
-def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | None = None) -> tuple[int, int]:
+def enforce_target_scope(
+    work_dir: Path, target_glob: str, base_commit: str | None = None, best_commit: str | None = None
+) -> tuple[int, int]:
+    # Rejections return to the recorded champion: a commit made outside step can sit before the candidate.
+    restore = best_commit or "HEAD~1"
     # --no-renames lists both sides of a rename, so moving a non-target file
     # into a target-matching name still counts as touching the non-target path.
     changed = git_diff_z(work_dir, "--name-only", "--no-renames", "HEAD~1")
     check_opt(bool(changed), "Candidate commit contains zero changed files")
     outside = [p for p in changed if not matches_target_glob(p, target_glob)]
     if outside:
-        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        run_git_cmd(work_dir, "reset", "--hard", restore)
         raise OptimizeError(f"Anti-cheat revert: modified paths outside '{target_glob}': {outside}")
 
     if base_commit:
@@ -427,19 +446,29 @@ def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | No
             if not matches_target_glob(p, target_glob)
         ]
         if drift:
-            run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+            run_git_cmd(work_dir, "reset", "--hard", restore)
             raise OptimizeError(f"Anti-cheat revert: paths outside '{target_glob}' changed since the base commit: {drift}")
 
-    # A target replaced by a symlink lets the evaluator read a non-target file through it.
-    raw = git_diff_z(work_dir, "--raw", "--no-renames", "HEAD~1")
-    # -z --raw emits ":<old mode> <new mode> <old sha> <new sha> <status>" then the path.
-    linked = [raw[i + 1] for i in range(0, len(raw) - 1, 2) if raw[i].split()[1] == "120000"]
+    # A target replaced by a symlink lets the evaluator read a non-target file through it. Check the whole
+    # candidate tree, so a symlink committed outside step is caught too. ls-tree -r -z emits
+    # "<mode> <type> <sha>\t<path>".
+    linked = sorted(
+        entry.split("\t", 1)[1]
+        for entry in git_z(work_dir, "ls-tree", "-r", "-z", "HEAD")
+        if "\t" in entry
+        and entry.split(" ", 1)[0] == "120000"
+        and (
+            matches_target_glob(entry.split("\t", 1)[1], target_glob)
+            or glob_can_match_under(entry.split("\t", 1)[1], target_glob)
+        )
+    )
     if linked:
-        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        run_git_cmd(work_dir, "reset", "--hard", restore)
         raise OptimizeError(f"Anti-cheat revert: target paths replaced by symlinks: {linked}")
 
     added, deleted = 0, 0
-    for row in git_diff_z(work_dir, "--numstat", "--no-renames", "HEAD~1"):
+    # Size is measured against the champion that best_metric belongs to, so earlier manual commits count.
+    for row in git_diff_z(work_dir, "--numstat", "--no-renames", f"{best_commit or 'HEAD~1'}..HEAD"):
         parts = row.split("\t")
         if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
             added += int(parts[0])
@@ -448,6 +477,7 @@ def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | No
 
 
 def append_tsv_row(tsv_path: Path, commit_sha: str, metric: float, ms: int, status: str, desc: str) -> None:
+    refuse_symlink_write(tsv_path)
     if not tsv_path.is_file():
         tsv_path.write_text("commit\tmetric\tduration_ms\tstatus\tdescription\n", encoding="utf-8")
     line = f"{commit_sha[:7]}\t{metric:.6f}\t{ms}ms\t{status}\t{sanitize_tsv_text(desc)}\n"
@@ -557,6 +587,13 @@ def init_optimization(
     if in_place:
         dirty = run_git_cmd(repo_root, "status", "--porcelain")
         check_opt(not dirty, "Refusing --in-place on a dirty working tree; omit --in-place to use an isolated worktree")
+        # Ignored files pass the clean-tree check, so an ignored run-state symlink would be written through.
+        linked_state = sorted(n for n in GITIGNORE_LINES if not n.endswith("/") and (repo_root / n).is_symlink())
+        check_opt(not linked_state, f"Run-state paths in the checkout are symlinks; refusing to write through them: {linked_state}")
+        start_ref = run_git_cmd(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+        if start_ref == "HEAD":
+            start_ref = run_git_cmd(repo_root, "rev-parse", "HEAD")
+        recovery = f"git -C \"{repo_root}\" checkout {start_ref} && git -C \"{repo_root}\" branch -D {branch}"
         # -B would silently move an existing branch and orphan an earlier experiment's commits.
         existing = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
@@ -583,6 +620,7 @@ def init_optimization(
             with exclude.open("a", encoding="utf-8") as handle:
                 handle.write(("\n" if existing_ex and existing_ex[-1].strip() else "") + ".ratchet/\n")
         run_git_cmd(repo_root, "worktree", "add", "-b", branch, str(wt_dir))
+        recovery = f"git -C \"{repo_root}\" worktree remove --force \"{wt_dir}\" && git -C \"{repo_root}\" branch -D {branch}"
         work_dir = wt_dir
 
         src_eval = repo_root / eval_file
@@ -600,6 +638,7 @@ def init_optimization(
         git_commit(work_dir, "chore(ratchet): lock autoresearch baseline scaffold")
 
     eval_digest = sha256_file(eval_path)
+    refuse_symlink_write(work_dir / ".eval.sha256")
     (work_dir / ".eval.sha256").write_text(f"{eval_digest}  {eval_file}\n", encoding="utf-8")
     if os.name != "nt":
         try:
@@ -609,26 +648,32 @@ def init_optimization(
             pass
 
     base_commit = run_git_cmd(work_dir, "rev-parse", "HEAD")
-    untracked_before = set(untracked_files(work_dir))
-    baseline_runs = run_eval_seeds(work_dir, resolved_eval_cmd, timeout_sec, seeds)
-    mutated = tracked_changes(work_dir)
-    if mutated:
-        run_git_cmd(work_dir, "reset", "--hard", "HEAD")
-        raise OptimizeError(f"Evaluator changed tracked files during Baseline Run 0: {mutated}")
-    # Evaluator output left in the tree would be staged into the next candidate by `git add -A`.
-    left_behind = sorted(set(untracked_files(work_dir)) - untracked_before)
-    check_opt(
-        not left_behind,
-        f"Evaluator created untracked files during Baseline Run 0: {left_behind}; "
-        "write them outside the repository or add them to .gitignore",
-    )
-    failed_base = next((r for r in baseline_runs if r.metric is None), None)
-    check_opt(
-        failed_base is None,
-        f"Baseline Run 0 failed or emitted no 'metric: <float>' line:\n{failed_base.log_tail if failed_base else ''}",
-    )
+    try:
+        untracked_before = set(untracked_files(work_dir))
+        baseline_runs = run_eval_seeds(work_dir, resolved_eval_cmd, timeout_sec, seeds)
+        mutated = tracked_changes(work_dir)
+        if mutated:
+            run_git_cmd(work_dir, "reset", "--hard", "HEAD")
+            raise OptimizeError(f"Evaluator changed tracked files during Baseline Run 0: {mutated}")
+        # Evaluator output left in the tree would be staged into the next candidate by `git add -A`.
+        left_behind = sorted(set(untracked_files(work_dir)) - untracked_before)
+        check_opt(
+            not left_behind,
+            f"Evaluator created untracked files during Baseline Run 0: {left_behind}; "
+            "write them outside the repository or add them to .gitignore",
+        )
+        failed_base = next((r for r in baseline_runs if r.metric is None), None)
+        check_opt(
+            failed_base is None,
+            f"Baseline Run 0 failed or emitted no 'metric: <float>' line:\n{failed_base.log_tail if failed_base else ''}",
+        )
+        baseline_mean, _ = aggregate_metrics([float(r.metric) for r in baseline_runs])
+        check_opt(math.isfinite(baseline_mean), "Baseline Run 0 metrics average to a non-finite value")
+    except OptimizeError as exc:
+        # The worktree or branch now exists, so a retry with the same slug would stop at that check.
+        raise OptimizeError(f"{exc}\nTo retry with the same --slug, first run: {recovery}") from exc
     baseline = ScalarEvalResult(
-        metric=sum(float(r.metric) for r in baseline_runs) / len(baseline_runs),
+        metric=baseline_mean,
         secondary=baseline_runs[0].secondary,
         duration_ms=int(sum(r.duration_ms for r in baseline_runs) / len(baseline_runs)),
         exit_code=0,
@@ -660,6 +705,7 @@ def init_optimization(
         "consecutive_discards": 0,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
+    refuse_symlink_write(work_dir / ".scalar_config.json")
     (work_dir / ".scalar_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     append_tsv_row(work_dir / "results.tsv", base_commit, float(baseline.metric), baseline.duration_ms, "keep", "baseline")
     return {
@@ -707,7 +753,9 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     git_commit(work_dir, f"exp: {clean_hyp}")
     cand_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
 
-    added, deleted = enforce_target_scope(work_dir, str(cfg["target_glob"]), str(cfg.get("base_commit") or ""))
+    added, deleted = enforce_target_scope(
+        work_dir, str(cfg["target_glob"]), str(cfg.get("base_commit") or ""), str(cfg["best_commit"])
+    )
     net_lines = added - deleted
 
     untracked_before = set(untracked_files(work_dir))
@@ -734,6 +782,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
             cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(created))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, runs[0].duration_ms, "crash", clean_hyp)
+        refuse_symlink_write(cfg_path)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return {
             "round": cfg["rounds_run"],
@@ -751,6 +800,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, failed.duration_ms, "crash", clean_hyp)
+        refuse_symlink_write(cfg_path)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
         return {
             "round": cfg["rounds_run"],
@@ -764,18 +814,29 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         }
 
     metrics = [float(r.metric) for r in runs if r.metric is not None]
-    mean_metric = sum(metrics) / len(metrics)
+    mean_metric, std_dev = aggregate_metrics(metrics)
     mean_ms = int(sum(r.duration_ms for r in runs) / len(runs))
-    std_dev = (
-        math.sqrt(sum((m - mean_metric) ** 2 for m in metrics) / len(metrics))
-        if len(metrics) > 1
-        else 0.0
-    )
     threshold = max(float(cfg["noise_floor"]), std_dev)
 
     best = float(cfg["best_metric"])
     direction = str(cfg["direction"])
     gain_pct = relative_improvement_pct(mean_metric, best, direction)
+    if not all(math.isfinite(v) for v in (mean_metric, std_dev, gain_pct)):
+        # Finite seeds can still compare to an infinite gain; never keep or leave HEAD on an unscored candidate.
+        run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
+        cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
+        append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, mean_ms, "crash", clean_hyp)
+        refuse_symlink_write(cfg_path)
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        return {
+            "round": cfg["rounds_run"],
+            "status": "crash",
+            "reason": "non_finite_aggregate",
+            "best_metric": cfg["best_metric"],
+            "best_commit": cfg["best_commit"],
+            "consecutive_discards": cfg["consecutive_discards"],
+            "stop": cfg["rounds_run"] >= cfg["rounds_cap"] or cfg["consecutive_discards"] >= 8,
+        }
     better = is_strictly_better(mean_metric, best, direction, threshold)
     tie = abs(mean_metric - best) <= threshold
     cleanup_win = tie and net_lines < 0
@@ -797,6 +858,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
 
     verify_eval_integrity(work_dir, cfg)
     append_tsv_row(work_dir / "results.tsv", cand_sha, mean_metric, mean_ms, status, clean_hyp)
+    refuse_symlink_write(cfg_path)
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
 
     return {
@@ -822,6 +884,21 @@ def handoff_optimization(
     cfg_path = work_dir / ".scalar_config.json"
     check_opt(cfg_path.is_file(), f"Missing .scalar_config.json in {work_dir}; run init first")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    try:
+        return _handoff_checked(work_dir, cfg, heldout_cmd, emit_pawl_plan)
+    except BaseException:
+        if heldout_cmd or emit_pawl_plan:
+            # A failed heldout or promotion request (integrity, HEAD, tracked edits, non-zero exit,
+            # timeout, no metric) must not leave an earlier promotion plan for the checkpoint to use.
+            stale_plan = work_dir / "pawl-plan.json"
+            if stale_plan.is_file() or stale_plan.is_symlink():
+                stale_plan.unlink()
+        raise
+
+
+def _handoff_checked(
+    work_dir: Path, cfg: dict[str, Any], heldout_cmd: str | None, emit_pawl_plan: bool
+) -> dict[str, Any]:
     verify_eval_integrity(work_dir, cfg)
     if heldout_cmd or emit_pawl_plan:
         # Heldout is scored at HEAD and the plan promotes best_commit, so the two must be the same commit.
@@ -850,23 +927,15 @@ def handoff_optimization(
             )
             return float(res.metric)
 
+        heldout_metric = _heldout("HEAD")
+        # Score the same heldout command on the baseline commit, so overfitting shows as a drop.
+        branch_ref = run_git_cmd(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
+        head_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
+        run_git_cmd(work_dir, "checkout", "-q", "--detach", str(cfg["base_commit"]))
         try:
-            heldout_metric = _heldout("HEAD")
-            # Score the same heldout command on the baseline commit, so overfitting shows as a drop.
-            branch_ref = run_git_cmd(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
-            head_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
-            run_git_cmd(work_dir, "checkout", "-q", "--detach", str(cfg["base_commit"]))
-            try:
-                heldout_base = _heldout("baseline")
-            finally:
-                run_git_cmd(work_dir, "checkout", "-q", branch_ref if branch_ref != "HEAD" else head_sha)
-        except BaseException:
-            # A failed heldout check (non-zero exit, timeout, no metric) must not leave an earlier
-            # promotion plan behind for the outer checkpoint to consume.
-            stale_plan = work_dir / "pawl-plan.json"
-            if stale_plan.is_file() or stale_plan.is_symlink():
-                stale_plan.unlink()
-            raise
+            heldout_base = _heldout("baseline")
+        finally:
+            run_git_cmd(work_dir, "checkout", "-q", branch_ref if branch_ref != "HEAD" else head_sha)
         heldout_regressed = is_strictly_better(
             heldout_base, heldout_metric, str(cfg["direction"]), float(cfg["noise_floor"])
         )
@@ -895,6 +964,7 @@ def handoff_optimization(
         "- Start a fresh cache-warm session with immutable program.md + eval.py prefix.",
     ]
     handoff_path = work_dir / "HANDOFF.md"
+    refuse_symlink_write(handoff_path)
     handoff_path.write_text("\n".join(lines[:15]) + "\n", encoding="utf-8")
 
     result: dict[str, Any] = {
@@ -951,6 +1021,7 @@ def handoff_optimization(
         }
         if not ui_target:
             pawl_plan["ui_skip_reason"] = f"Scalar optimization scoped strictly to non-UI target pattern {cfg['target_glob']}."
+        refuse_symlink_write(plan_path)
         plan_path.write_text(json.dumps(pawl_plan, indent=2) + "\n", encoding="utf-8")
         result["pawl_plan_path"] = str(plan_path)
     return result
