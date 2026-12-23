@@ -14,6 +14,7 @@
 - The promotion plan's `ui` flag also counts target files the winner deleted, so removing the last UI file cannot skip the UI gate.
 - Git calls and the evaluator run with inherited `GIT_DIR`, `GIT_WORK_TREE` and related variables removed, so they cannot reach the primary checkout; `init` refuses a target glob that runs through a symlinked folder; an interrupted evaluation kills the evaluator and puts `HEAD` back on the recorded best commit; `.svg` targets count as UI. `init` refuses a symlinked `.gitignore` instead of appending through it.
 - `init` refuses any tracked symlinked folder that the target glob can reach, including through wildcards in folder names (`t*/*.txt`, or `*.txt`, since `*` crosses `/`); an interrupted step resets to the recorded best commit even when a target-only commit made outside `step` sits in between; the optimizer tests run git with those location variables removed.
+- Git calls also drop `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT` and the other repository-local variables that `git rev-parse --local-env-vars` lists, so a caller cannot install hooks or config in the worktree; `init --in-place` refuses an existing `autoresearch/<slug>` branch instead of resetting it; `init` refuses an evaluator that leaves untracked files behind, and `step` stops before committing when an untracked non-target file would be staged, so the candidate's edits are not reset away.
 
 ## 1.0.0 (2026-12-10)
 

@@ -55,17 +55,27 @@ def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-# Inherited repository-location variables override `git -C`, so a caller with GIT_DIR or
-# GIT_WORK_TREE set could make the optimizer commit or reset the primary checkout.
+# Inherited repository-local variables override `git -C`: GIT_DIR or GIT_WORK_TREE could make the
+# optimizer commit or reset the primary checkout, and GIT_CONFIG_* could install hooks or rewrite
+# config inside the worktree. This is `git rev-parse --local-env-vars` plus GIT_NAMESPACE.
 GIT_LOCATION_VARS = (
     "GIT_DIR",
     "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
     "GIT_INDEX_FILE",
     "GIT_OBJECT_DIRECTORY",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_NAMESPACE",
     "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_INTERNAL_SUPER_PREFIX",
 )
 
 
@@ -73,7 +83,15 @@ def clean_git_env() -> dict[str, str]:
     env = dict(os.environ)
     for name in GIT_LOCATION_VARS:
         env.pop(name, None)
+    # GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n> are inert without GIT_CONFIG_COUNT; drop them anyway.
+    for name in [n for n in env if n.startswith(("GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"))]:
+        env.pop(name, None)
     return env
+
+
+def untracked_files(work_dir: Path) -> list[str]:
+    """Untracked paths that .gitignore does not cover, i.e. what `git add -A` would pick up."""
+    return git_z(work_dir, "ls-files", "-z", "--others", "--exclude-standard")
 
 
 def run_git_cmd(cwd: Path, *args: str) -> str:
@@ -539,7 +557,15 @@ def init_optimization(
     if in_place:
         dirty = run_git_cmd(repo_root, "status", "--porcelain")
         check_opt(not dirty, "Refusing --in-place on a dirty working tree; omit --in-place to use an isolated worktree")
-        run_git_cmd(repo_root, "checkout", "-B", branch)
+        # -B would silently move an existing branch and orphan an earlier experiment's commits.
+        existing = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
+            capture_output=True,
+            check=False,
+            env=clean_git_env(),
+        )
+        check_opt(existing.returncode != 0, f"Branch {branch} already exists; pick another --slug or delete the branch first")
+        run_git_cmd(repo_root, "checkout", "-b", branch)
         work_dir = repo_root
     else:
         wt_dir = (repo_root / ".ratchet" / "worktrees" / slug).resolve()
@@ -583,11 +609,19 @@ def init_optimization(
             pass
 
     base_commit = run_git_cmd(work_dir, "rev-parse", "HEAD")
+    untracked_before = set(untracked_files(work_dir))
     baseline_runs = run_eval_seeds(work_dir, resolved_eval_cmd, timeout_sec, seeds)
     mutated = tracked_changes(work_dir)
     if mutated:
         run_git_cmd(work_dir, "reset", "--hard", "HEAD")
         raise OptimizeError(f"Evaluator changed tracked files during Baseline Run 0: {mutated}")
+    # Evaluator output left in the tree would be staged into the next candidate by `git add -A`.
+    left_behind = sorted(set(untracked_files(work_dir)) - untracked_before)
+    check_opt(
+        not left_behind,
+        f"Evaluator created untracked files during Baseline Run 0: {left_behind}; "
+        "write them outside the repository or add them to .gitignore",
+    )
     failed_base = next((r for r in baseline_runs if r.metric is None), None)
     check_opt(
         failed_base is None,
@@ -652,6 +686,14 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
 
     dirty_lines = [ln for ln in run_git_cmd(work_dir, "status", "--porcelain").splitlines() if ln.strip()]
     check_opt(bool(dirty_lines), "No candidate edits detected in worktree")
+    # An untracked non-target file (often evaluator output) would make the scope check reset the
+    # whole candidate away, so stop before committing and leave the edits in place.
+    stray = [p for p in untracked_files(work_dir) if not matches_target_glob(p, str(cfg["target_glob"]))]
+    check_opt(
+        not stray,
+        f"Untracked files outside '{cfg['target_glob']}' would be staged into the candidate: {stray}; "
+        "remove them or add them to .gitignore, then run step again",
+    )
 
     clean_hyp = sanitize_tsv_text(hypothesis)
     run_git_cmd(work_dir, "add", "-A")

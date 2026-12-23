@@ -485,6 +485,53 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertEqual(self._head(work_dir), best)
         self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
 
+    @unittest.skipIf(os.name == "nt", "shell hooks need sh on Windows")
+    def test_step_ignores_inherited_git_config_overrides(self) -> None:
+        # GIT_CONFIG_COUNT/KEY/VALUE from the caller must not install hooks or other config in the worktree.
+        work_dir = self._init()
+        hooks = Path(self.tmp.name) / "hostile-hooks"
+        hooks.mkdir()
+        marker = Path(self.tmp.name) / "hook-ran"
+        hook = hooks / "pre-commit"
+        hook.write_text(f"#!/bin/sh\ntouch '{marker}'\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        hostile = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath", "GIT_CONFIG_VALUE_0": str(hooks)}
+        with mock.patch.dict(os.environ, hostile):
+            result = optimize.step_optimization(str(work_dir), "raise under hostile config")
+        self.assertEqual(result["status"], "keep", result)
+        self.assertFalse(marker.exists())
+
+    def test_in_place_init_refuses_an_existing_experiment_branch(self) -> None:
+        start = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", "-b", "autoresearch/climb"], check=True)
+        (self.repo / "target.txt").write_text("9.0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "earlier winner"], check=True)
+        winner = self._head(self.repo)
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-q", start], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "already exists"):
+            self._init(in_place=True)
+        ref = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "autoresearch/climb"], text=True).strip()
+        self.assertEqual(ref, winner)
+
+    def test_init_refuses_evaluator_that_leaves_untracked_files(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "Path('evaluation-report.json').write_text('{}', encoding='utf-8')\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "reporting eval"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "evaluation-report.json"):
+            self._init()
+
+    def test_step_refuses_untracked_non_target_file_and_keeps_the_candidate(self) -> None:
+        work_dir = self._init()
+        base = self._head(work_dir)
+        (work_dir / "stray-report.json").write_text("{}", encoding="utf-8")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "stray-report.json"):
+            optimize.step_optimization(str(work_dir), "raise beside a stray file")
+        self.assertEqual(self._head(work_dir), base)
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
+
     def test_handoff_marks_svg_target_as_ui(self) -> None:
         self._commit_paths("target.svg")
         work_dir = self._init()
