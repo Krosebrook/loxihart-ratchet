@@ -368,5 +368,16 @@ class RatchetOptimizeTests(unittest.TestCase):
         with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
             self._init(eval_file="ev\\al.py")
 
+    def test_handoff_marks_plan_as_ui_when_winner_deletes_the_last_ui_target(self) -> None:
+        # Deleting the only HTML target must still route the promotion through the UI gate.
+        self._commit_paths("target.html")
+        work_dir = self._init()
+        (work_dir / "target.html").unlink()
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "drop the page, raise the metric")["status"], "keep")
+        optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        plan = json.loads((work_dir / "pawl-plan.json").read_text(encoding="utf-8"))
+        self.assertTrue(plan["ui"], plan)
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@
 - Second review round: scope checks read Git paths NUL-delimited, so non-ASCII target names are no longer reverted as out of scope; a heldout regression deletes any plan left by an earlier handoff; heldout and promotion handoffs run only at the recorded best commit.
 - Third review round: `init` refuses target paths that are already symlinks; the MCP server always puts its own folder first on `sys.path`, including when embedded in another process.
 - Fourth review round: `init` refuses a symlinked evaluator and refuses to start when the project already tracks a file named like one of its run-state artifacts (`results.tsv`, `run.log`, `HANDOFF.md`, `.eval.sha256`, `.scalar_config.json`, `pawl-plan.json`); the check reads both `HEAD` and the index, ignores case and also catches folders with those names.
+- The promotion plan's `ui` flag also counts target files the winner deleted, so removing the last UI file cannot skip the UI gate.
 
 ## 1.0.0 (2026-12-10)
 

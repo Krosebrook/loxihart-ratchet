@@ -754,9 +754,12 @@ def handoff_optimization(
             result["pawl_plan_skipped"] = "heldout regressed against the baseline; pick an earlier keep from results.tsv"
     elif emit_pawl_plan:
         ui_exts = (".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte")
-        target_files = [
-            f for f in run_git_cmd(work_dir, "ls-files").splitlines() if matches_target_glob(f, str(cfg["target_glob"]))
-        ]
+        # Surviving target files plus every path the winner touched, deletions included, so removing
+        # the last UI file cannot route the promotion around the UI gate.
+        candidate_paths = set(git_z(work_dir, "ls-files", "-z")) | set(
+            git_diff_z(work_dir, "--name-only", "--no-renames", f"{cfg['base_commit']}..{cfg['best_commit']}")
+        )
+        target_files = sorted(f for f in candidate_paths if matches_target_glob(f, str(cfg["target_glob"])))
         ui_target = any(ext in str(cfg["target_glob"]).lower() for ext in ui_exts) or any(
             f.lower().endswith(ui_exts) for f in target_files
         )
