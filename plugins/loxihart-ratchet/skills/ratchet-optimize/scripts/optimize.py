@@ -703,6 +703,7 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     added, deleted = enforce_target_scope(work_dir, str(cfg["target_glob"]), str(cfg.get("base_commit") or ""))
     net_lines = added - deleted
 
+    untracked_before = set(untracked_files(work_dir))
     try:
         runs = run_eval_seeds(work_dir, str(cfg["eval_cmd"]), int(cfg["timeout_sec"]), int(cfg.get("seeds", 1)))
     except BaseException:
@@ -716,7 +717,10 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     # Rejections return to the recorded champion, not HEAD~1: a target-only commit made outside
     # step can sit between them, and it was scored together with this candidate.
     mutated = tracked_changes(work_dir)
-    if mutated:
+    # New untracked output would be staged into the next candidate by `git add -A`; reset --hard leaves
+    # it in place, so report it and let the next step's stray-file check stop until it is removed.
+    created = sorted(set(untracked_files(work_dir)) - untracked_before)
+    if mutated or created:
         # The score came from files the evaluator rewrote, not from the committed candidate.
         run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
@@ -725,8 +729,8 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         return {
             "round": cfg["rounds_run"],
             "status": "crash",
-            "reason": "evaluator_changed_tracked_files",
-            "changed": mutated,
+            "reason": "evaluator_changed_tracked_files" if mutated else "evaluator_created_untracked_files",
+            "changed": mutated or created,
             "best_metric": cfg["best_metric"],
             "best_commit": cfg["best_commit"],
             "consecutive_discards": cfg["consecutive_discards"],
