@@ -839,8 +839,10 @@ class RatchetOptimizeTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "silent eval"], check=True)
         with self.assertRaises(optimize.OptimizeError) as ctx:
             self._init()
-        self.assertIn("worktree remove --force", str(ctx.exception))
-        self.assertIn("autoresearch/climb", str(ctx.exception))
+        # On Windows each argument is double-quoted for cmd.exe, so compare the words without quotes.
+        words = str(ctx.exception).replace('"', "")
+        self.assertIn("worktree remove --force", words)
+        self.assertIn("branch -D autoresearch/climb", words)
 
     def test_step_survives_metrics_whose_spread_overflows(self) -> None:
         work_dir = self._init()
