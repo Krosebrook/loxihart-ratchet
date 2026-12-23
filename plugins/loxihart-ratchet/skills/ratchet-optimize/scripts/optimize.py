@@ -191,6 +191,8 @@ def sanitize_tsv_text(text: str) -> str:
 
 def ensure_worktree_gitignore(work_dir: Path) -> bool:
     gi = work_dir / ".gitignore"
+    # Appending through a symlink would write into whatever file it points at, possibly outside the repo.
+    check_opt(not gi.is_symlink(), f"{gi} is a symlink; refusing to append ignore rules through it")
     existing = gi.read_text(encoding="utf-8").splitlines() if gi.is_file() else []
     missing = [entry for entry in GITIGNORE_LINES if entry not in existing]
     if not missing:
@@ -445,6 +447,10 @@ def init_optimization(
     # A target that is already a symlink lets the evaluator read a file the scope check never sees.
     linked_targets = sorted(
         {path for mode, path in tracked if mode == "120000" and matches_target_glob(path, target_glob)}
+    )
+    check_opt(
+        not any(mode == "120000" and path == ".gitignore" for mode, path in tracked),
+        "The project's .gitignore is a symlink; init would append ignore rules to the file it points at",
     )
     # A symlinked folder on the glob's literal prefix sends target edits outside the repo, where git sees nothing.
     glob_norm = target_glob.replace("\\", "/")

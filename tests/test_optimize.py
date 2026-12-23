@@ -451,5 +451,16 @@ class RatchetOptimizeTests(unittest.TestCase):
         plan = json.loads((work_dir / "pawl-plan.json").read_text(encoding="utf-8"))
         self.assertTrue(plan["ui"], plan)
 
+    @unittest.skipIf(os.name == "nt", "symlinks need extra privileges on Windows")
+    def test_init_refuses_symlinked_gitignore_and_writes_nothing_outside(self) -> None:
+        outside = Path(self.tmp.name) / "unrelated.txt"
+        outside.write_text("someone else's file\n", encoding="utf-8")
+        os.symlink(str(outside), self.repo / ".gitignore")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "symlinked gitignore"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            self._init()
+        self.assertEqual(outside.read_text(encoding="utf-8"), "someone else's file\n")
+
 if __name__ == "__main__":
     unittest.main()

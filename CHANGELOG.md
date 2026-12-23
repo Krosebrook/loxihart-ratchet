@@ -12,7 +12,7 @@
 - Third review round: `init` refuses target paths that are already symlinks; the MCP server always puts its own folder first on `sys.path`, including when embedded in another process.
 - Fourth review round: `init` refuses a symlinked evaluator and refuses to start when the project already tracks a file named like one of its run-state artifacts (`results.tsv`, `run.log`, `HANDOFF.md`, `.eval.sha256`, `.scalar_config.json`, `pawl-plan.json`); the check reads both `HEAD` and the index, ignores case and also catches folders with those names.
 - The promotion plan's `ui` flag also counts target files the winner deleted, so removing the last UI file cannot skip the UI gate.
-- Git calls and the evaluator run with inherited `GIT_DIR`, `GIT_WORK_TREE` and related variables removed, so they cannot reach the primary checkout; `init` refuses a target glob that runs through a symlinked folder; an interrupted evaluation kills the evaluator and puts `HEAD` back on the recorded best commit; `.svg` targets count as UI.
+- Git calls and the evaluator run with inherited `GIT_DIR`, `GIT_WORK_TREE` and related variables removed, so they cannot reach the primary checkout; `init` refuses a target glob that runs through a symlinked folder; an interrupted evaluation kills the evaluator and puts `HEAD` back on the recorded best commit; `.svg` targets count as UI. `init` refuses a symlinked `.gitignore` instead of appending through it.
 
 ## 1.0.0 (2026-12-10)
 
