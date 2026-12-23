@@ -223,9 +223,28 @@ def sanitize_tsv_text(text: str) -> str:
 
 
 def cmd_quote(arg: str) -> str:
-    """Quote one argument for cmd.exe: inside double quotes & | < > ^ are literal. % still expands there,
-    so it is closed out and escaped with ^, which cmd.exe honors only outside quotes."""
-    return '"' + arg.replace('"', '""').replace("%", '"^%"') + '"'
+    """Quote one argument for cmd.exe and the C runtime that splits the program's arguments.
+
+    Inside double quotes cmd.exe treats & | < > ^ as text. % still expands there, so it is closed out and
+    escaped with ^, which cmd.exe honors only outside quotes. An embedded " becomes "", which keeps cmd.exe's
+    quote state in step. Backslashes are literal except before a quote, so a run of them right before any
+    quote (embedded, inserted or closing, as in C:\\) is doubled.
+    """
+    out = ['"']
+    backslashes = 0
+    for ch in arg:
+        if ch == "\\":
+            backslashes += 1
+            continue
+        if ch in ('"', "%"):
+            out.append("\\" * (backslashes * 2))
+            out.append('""' if ch == '"' else '"^%"')
+        else:
+            out.append("\\" * backslashes)
+            out.append(ch)
+        backslashes = 0
+    out.append("\\" * (backslashes * 2) + '"')
+    return "".join(out)
 
 
 def shell_command(args: list[str]) -> str:

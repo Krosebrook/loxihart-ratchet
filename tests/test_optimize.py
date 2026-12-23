@@ -773,6 +773,19 @@ class RatchetOptimizeTests(unittest.TestCase):
             line = optimize.shell_command(["git", "-C", r"C:\repo&x", "checkout", "topic&cd>pwned", "50%off"])
         self.assertEqual(line, '"git" "-C" "C:\\repo&x" "checkout" "topic&cd>pwned" "50"^%"off"')
 
+    def test_shell_command_doubles_backslashes_before_a_closing_quote_on_windows(self) -> None:
+        # Unpaired, the final \\" of "C:\\" would reach the program as a literal quote.
+        with mock.patch.object(optimize.os, "name", "nt"):
+            line = optimize.shell_command(["git", "-C", "C:\\", "a\\\\b\\"])
+        self.assertEqual(line, '"git" "-C" "C:\\\\" "a\\\\b\\\\"')
+
+    @unittest.skipUnless(os.name == "nt", "checks how cmd.exe and the C runtime split the quoted line")
+    def test_shell_command_round_trips_through_cmd(self) -> None:
+        values = ["C:\\", "a&b|c<d>e^f", "50%off", "%PATH%", 'say "hi"&x', "trailing\\"]
+        probe = [sys.executable, "-c", "import json, sys; print(json.dumps(sys.argv[1:]))", *values]
+        out = subprocess.run(optimize.shell_command(probe), shell=True, check=True, capture_output=True, text=True)
+        self.assertEqual(json.loads(out.stdout), values)
+
     def test_in_place_recovery_lists_files_the_baseline_evaluator_left(self) -> None:
         (self.repo / "eval.py").write_text(
             EVAL_PY + "Path('out.txt').write_text('x', encoding='utf-8')\n", encoding="utf-8"
