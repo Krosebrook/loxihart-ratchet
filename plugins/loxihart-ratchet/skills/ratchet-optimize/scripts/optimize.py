@@ -688,7 +688,14 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     check_opt(bool(dirty_lines), "No candidate edits detected in worktree")
     # An untracked non-target file (often evaluator output) would make the scope check reset the
     # whole candidate away, so stop before committing and leave the edits in place.
-    stray = [p for p in untracked_files(work_dir) if not matches_target_glob(p, str(cfg["target_glob"]))]
+    # Files an earlier evaluation created are blocked even when they match the target glob, so
+    # evaluator output can never be staged and kept as part of a candidate.
+    evaluator_outputs = set(cfg.get("evaluator_outputs", []))
+    stray = [
+        p
+        for p in untracked_files(work_dir)
+        if p in evaluator_outputs or not matches_target_glob(p, str(cfg["target_glob"]))
+    ]
     check_opt(
         not stray,
         f"Untracked files outside '{cfg['target_glob']}' would be staged into the candidate: {stray}; "
@@ -723,6 +730,8 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     if mutated or created:
         # The score came from files the evaluator rewrote, not from the committed candidate.
         run_git_cmd(work_dir, "reset", "--hard", str(cfg["best_commit"]))
+        if created:
+            cfg["evaluator_outputs"] = sorted(set(cfg.get("evaluator_outputs", [])) | set(created))
         cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
         append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, runs[0].duration_ms, "crash", clean_hyp)
         cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")

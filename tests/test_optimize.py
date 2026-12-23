@@ -569,6 +569,22 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertIn("late-report.json", result["changed"])
         self.assertEqual(self._head(work_dir), best)
 
+    def test_evaluator_output_matching_the_target_glob_blocks_the_next_step(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "if float(first) > 1.5:\n    Path('target.extra').write_text('x', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "target-shaped output"], check=True)
+        work_dir = self._init()
+        best = self._head(work_dir)
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "crash")
+        (work_dir / "target.txt").write_text("3.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "target.extra"):
+            optimize.step_optimization(str(work_dir), "raise again")
+        self.assertEqual(self._head(work_dir), best)
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "3.0\n")
+
     def test_handoff_marks_svg_target_as_ui(self) -> None:
         self._commit_paths("target.svg")
         work_dir = self._init()
