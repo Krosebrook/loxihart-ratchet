@@ -288,7 +288,8 @@ class RatchetOptimizeTests(unittest.TestCase):
         (self.repo / name).write_text("1.0\n", encoding="utf-8")
         (self.repo / "eval_u.py").write_text(
             "from pathlib import Path\n"
-            f"print(f'metric: {{float(Path({name!r}).read_text(encoding=\"utf-8\").split()[0])}}')\n",
+            f"value = float(Path({name!r}).read_text(encoding='utf-8').split()[0])\n"
+            "print('metric: ' + str(value))\n",
             encoding="utf-8",
         )
         subprocess.run(["git", "-C", str(self.repo), "add", "."], check=True)
