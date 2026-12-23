@@ -278,6 +278,17 @@ class RatchetOptimizeTests(unittest.TestCase):
         self.assertTrue(second["heldout_regressed"])
         self.assertFalse((work_dir / "pawl-plan.json").exists(), "stale promotion plan survived a heldout regression")
 
+    def test_failed_heldout_removes_an_earlier_promotion_plan(self) -> None:
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        self.assertTrue((work_dir / "pawl-plan.json").is_file())
+        failing = f'"{Path(sys.executable).as_posix()}" -c "raise SystemExit(1)"'
+        with self.assertRaises(optimize.OptimizeError):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=failing, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists(), "promotion plan survived a failed heldout check")
+
     def test_handoff_refuses_when_head_is_not_the_recorded_best_commit(self) -> None:
         cmd = self._commit_heldout_reversed()
         work_dir = self._init()

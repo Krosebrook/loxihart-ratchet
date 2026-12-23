@@ -841,15 +841,23 @@ def handoff_optimization(
             )
             return float(res.metric)
 
-        heldout_metric = _heldout("HEAD")
-        # Score the same heldout command on the baseline commit, so overfitting shows as a drop.
-        branch_ref = run_git_cmd(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
-        head_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
-        run_git_cmd(work_dir, "checkout", "-q", "--detach", str(cfg["base_commit"]))
         try:
-            heldout_base = _heldout("baseline")
-        finally:
-            run_git_cmd(work_dir, "checkout", "-q", branch_ref if branch_ref != "HEAD" else head_sha)
+            heldout_metric = _heldout("HEAD")
+            # Score the same heldout command on the baseline commit, so overfitting shows as a drop.
+            branch_ref = run_git_cmd(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
+            head_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
+            run_git_cmd(work_dir, "checkout", "-q", "--detach", str(cfg["base_commit"]))
+            try:
+                heldout_base = _heldout("baseline")
+            finally:
+                run_git_cmd(work_dir, "checkout", "-q", branch_ref if branch_ref != "HEAD" else head_sha)
+        except BaseException:
+            # A failed heldout check (non-zero exit, timeout, no metric) must not leave an earlier
+            # promotion plan behind for the outer checkpoint to consume.
+            stale_plan = work_dir / "pawl-plan.json"
+            if stale_plan.is_file() or stale_plan.is_symlink():
+                stale_plan.unlink()
+            raise
         heldout_regressed = is_strictly_better(
             heldout_base, heldout_metric, str(cfg["direction"]), float(cfg["noise_floor"])
         )
