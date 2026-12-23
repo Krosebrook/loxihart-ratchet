@@ -25,9 +25,9 @@ Loxihart Ratchet locks high-risk refactors and multi-file migrations into small,
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-026BD2)
 ![Format: Agent Skills + MCP](https://img.shields.io/badge/format-Agent%20Skills%20%2B%20MCP-0A0A0C)
-![Version: 1.0.0](https://img.shields.io/badge/version-1.0.0-026BD2)
+![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-026BD2)
 
-## What v1.0.0 ships
+## What v1.1.0 ships
 
 - Hash-chained Pawl Ledger (`schema: 2`): Append-only `.ratchet/checkpoints/<id>/ledger.jsonl` linking `prev_sha256 -> event_sha256` with full `state.json` replay across workspace trees, file modes, archived gate reports, and referenced evidence files.
 - Executable `run-gate` verifier: Executes real test commands in an isolated process group with timeout reaping, verifies zero working-tree mutation during test runs, scans dirty and untracked files for leaked secrets and optional em-dash/placeholder prose slop, and archives transcripts automatically.

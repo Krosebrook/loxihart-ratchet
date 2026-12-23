@@ -126,17 +126,20 @@ def split_command_args(command_str: str, is_windows: bool | None = None) -> list
 
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
-        if proc.poll() is None:
-            proc.kill()
-    else:
+    if os.name != "nt":
+        # Kill the whole group even if the leader already exited: a child that
+        # inherited stdout would otherwise keep the pipe open and hang the drain.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
-            proc.kill()
+            if proc.poll() is None:
+                proc.kill()
+        return
+    # Windows: taskkill /T walks the tree from the leader, so run it even if the
+    # leader has exited; the bounded drain in run_eval_once covers any orphan.
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+    if proc.poll() is None:
+        proc.kill()
 
 
 def sanitize_tsv_text(text: str) -> str:
@@ -208,7 +211,10 @@ def run_eval_once(
             timed_out = True
             code = 124
             terminate_process_tree(proc)
-            out_txt, _ = proc.communicate()
+            try:
+                out_txt, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                out_txt = ""
     except OSError as exc:
         out_txt = str(exc)
         code = 127
@@ -225,11 +231,41 @@ def run_eval_once(
     m_match = METRIC_RE.search(raw)
     s_match = SECONDARY_RE.search(raw)
     metric = float(m_match.group(1)) if m_match else None
+    if metric is not None and not math.isfinite(metric):
+        metric = None  # an overflowed score like 1e9999 must not win every round
     secondary = sanitize_tsv_text(s_match.group(1)) if s_match else ""
     return ScalarEvalResult(metric, secondary, duration_ms, code, False, tail)
 
 
+def run_eval_seeds(work_dir: Path, eval_cmd: str, timeout_sec: int, seeds: int) -> list[ScalarEvalResult]:
+    """Run the evaluator the same way for baseline and candidates: seeded 0..n-1 when seeds > 1."""
+    return [
+        run_eval_once(work_dir, eval_cmd, timeout_sec, seed=(idx if seeds > 1 else None))
+        for idx in range(max(1, seeds))
+    ]
+
+
+def tracked_changes(work_dir: Path) -> list[str]:
+    return [ln for ln in run_git_cmd(work_dir, "status", "--porcelain", "--untracked-files=no").splitlines() if ln.strip()]
+
+
 def verify_eval_integrity(work_dir: Path, cfg: dict[str, Any]) -> None:
+    # The lock file is untracked and writable, so also anchor the evaluator to the
+    # tracked base commit: it must be an ancestor of HEAD and hold the same evaluator.
+    base = str(cfg.get("base_commit", ""))
+    if base:
+        anc = subprocess.run(
+            ["git", "-C", str(work_dir), "merge-base", "--is-ancestor", base, "HEAD"],
+            capture_output=True,
+            check=False,
+        )
+        check_opt(anc.returncode == 0, f"Anti-cheat abort: base commit {base[:12]} is not an ancestor of HEAD")
+        base_blob = run_git_cmd(work_dir, "rev-parse", f"{base}:{cfg['eval_file']}")
+        live_blob = run_git_cmd(work_dir, "hash-object", "--", str(cfg["eval_file"]))
+        check_opt(
+            base_blob == live_blob,
+            f"Anti-cheat abort: {cfg['eval_file']} differs from the base commit {base[:12]}",
+        )
     lock_file = work_dir / ".eval.sha256"
     check_opt(lock_file.is_file(), "Missing .eval.sha256 grader lock file")
     expected = lock_file.read_text(encoding="utf-8").strip().split()[0]
@@ -246,7 +282,7 @@ def matches_target_glob(rel_path: str, target_glob: str) -> bool:
     return fnmatch.fnmatchcase(norm_path, norm_glob)
 
 
-def enforce_target_scope(work_dir: Path, target_glob: str) -> tuple[int, int]:
+def enforce_target_scope(work_dir: Path, target_glob: str, base_commit: str | None = None) -> tuple[int, int]:
     changed = [
         ln.strip()
         # --no-renames lists both sides of a rename, so moving a non-target file
@@ -259,6 +295,17 @@ def enforce_target_scope(work_dir: Path, target_glob: str) -> tuple[int, int]:
     if outside:
         run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
         raise OptimizeError(f"Anti-cheat revert: modified paths outside '{target_glob}': {outside}")
+
+    if base_commit:
+        # Commits made outside step (base..HEAD~1) never pass through the per-step check above.
+        drift = [
+            ln.strip()
+            for ln in run_git_cmd(work_dir, "diff", "--name-only", "--no-renames", f"{base_commit}..HEAD").splitlines()
+            if ln.strip() and not matches_target_glob(ln.strip(), target_glob)
+        ]
+        if drift:
+            run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+            raise OptimizeError(f"Anti-cheat revert: paths outside '{target_glob}' changed since the base commit: {drift}")
 
     # A target replaced by a symlink lets the evaluator read a non-target file through it.
     linked = [
@@ -327,6 +374,7 @@ def init_optimization(
     check_opt(1 <= rounds_cap <= 500, "rounds_cap must be between 1 and 500")
     check_opt(1 <= seeds <= 20, "seeds must be between 1 and 20")
     check_opt(1 <= timeout_sec <= 600, "timeout_sec must be between 1 and 600")
+    check_opt(math.isfinite(noise_floor) and noise_floor >= 0, "noise_floor must be a finite number >= 0")
 
     check_opt(
         not matches_target_glob(eval_file, target_glob),
@@ -338,7 +386,7 @@ def init_optimization(
     same = os.path.samefile(top, repo_root) if (top.exists() and repo_root.exists()) else (top == repo_root)
     check_opt(same, "--project must point directly to the Git repository root")
 
-    resolved_eval_cmd = eval_cmd or f'"{Path(sys.executable).as_posix()}" -B {eval_file}'
+    resolved_eval_cmd = eval_cmd or f'"{Path(sys.executable).as_posix()}" -B "{eval_file}"'
     branch = f"autoresearch/{slug}"
 
     if in_place:
@@ -351,6 +399,16 @@ def init_optimization(
         check_opt(wt_dir.is_relative_to(repo_root), "Worktree path escaped repository root")
         check_opt(not wt_dir.exists(), f"Optimization worktree already exists: {wt_dir}")
         wt_dir.parent.mkdir(parents=True, exist_ok=True)
+        # Ignore .ratchet/ through info/exclude so the primary checkout stays clean
+        # without editing a tracked .gitignore.
+        exclude = Path(run_git_cmd(repo_root, "rev-parse", "--git-path", "info/exclude"))
+        if not exclude.is_absolute():
+            exclude = repo_root / exclude
+        existing_ex = exclude.read_text(encoding="utf-8").splitlines() if exclude.is_file() else []
+        if ".ratchet/" not in existing_ex:
+            exclude.parent.mkdir(parents=True, exist_ok=True)
+            with exclude.open("a", encoding="utf-8") as handle:
+                handle.write(("\n" if existing_ex and existing_ex[-1].strip() else "") + ".ratchet/\n")
         run_git_cmd(repo_root, "worktree", "add", "-b", branch, str(wt_dir))
         work_dir = wt_dir
 
@@ -372,15 +430,29 @@ def init_optimization(
     (work_dir / ".eval.sha256").write_text(f"{eval_digest}  {eval_file}\n", encoding="utf-8")
     if os.name != "nt":
         try:
-            os.chmod(eval_path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+            current = stat.S_IMODE(eval_path.stat().st_mode)
+            os.chmod(eval_path, current & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
         except OSError:
             pass
 
     base_commit = run_git_cmd(work_dir, "rev-parse", "HEAD")
-    baseline = run_eval_once(work_dir, resolved_eval_cmd, timeout_sec)
+    baseline_runs = run_eval_seeds(work_dir, resolved_eval_cmd, timeout_sec, seeds)
+    mutated = tracked_changes(work_dir)
+    if mutated:
+        run_git_cmd(work_dir, "reset", "--hard", "HEAD")
+        raise OptimizeError(f"Evaluator changed tracked files during Baseline Run 0: {mutated}")
+    failed_base = next((r for r in baseline_runs if r.metric is None), None)
     check_opt(
-        baseline.metric is not None,
-        f"Baseline Run 0 failed or emitted no 'metric: <float>' line:\n{baseline.log_tail}",
+        failed_base is None,
+        f"Baseline Run 0 failed or emitted no 'metric: <float>' line:\n{failed_base.log_tail if failed_base else ''}",
+    )
+    baseline = ScalarEvalResult(
+        metric=sum(float(r.metric) for r in baseline_runs) / len(baseline_runs),
+        secondary=baseline_runs[0].secondary,
+        duration_ms=int(sum(r.duration_ms for r in baseline_runs) / len(baseline_runs)),
+        exit_code=0,
+        timed_out=False,
+        log_tail=baseline_runs[-1].log_tail,
     )
 
     cfg: dict[str, Any] = {
@@ -439,20 +511,29 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
     git_commit(work_dir, f"exp: {clean_hyp}")
     cand_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
 
-    added, deleted = enforce_target_scope(work_dir, str(cfg["target_glob"]))
+    added, deleted = enforce_target_scope(work_dir, str(cfg["target_glob"]), str(cfg.get("base_commit") or ""))
     net_lines = added - deleted
 
-    seeds = max(1, int(cfg.get("seeds", 1)))
-    runs = [
-        run_eval_once(
-            work_dir,
-            str(cfg["eval_cmd"]),
-            int(cfg["timeout_sec"]),
-            seed=(idx if seeds > 1 else None),
-        )
-        for idx in range(seeds)
-    ]
+    runs = run_eval_seeds(work_dir, str(cfg["eval_cmd"]), int(cfg["timeout_sec"]), int(cfg.get("seeds", 1)))
     cfg["rounds_run"] = int(cfg["rounds_run"]) + 1
+
+    mutated = tracked_changes(work_dir)
+    if mutated:
+        # The score came from files the evaluator rewrote, not from the committed candidate.
+        run_git_cmd(work_dir, "reset", "--hard", "HEAD~1")
+        cfg["consecutive_discards"] = int(cfg["consecutive_discards"]) + 1
+        append_tsv_row(work_dir / "results.tsv", cand_sha, 0.0, runs[0].duration_ms, "crash", clean_hyp)
+        cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+        return {
+            "round": cfg["rounds_run"],
+            "status": "crash",
+            "reason": "evaluator_changed_tracked_files",
+            "changed": mutated,
+            "best_metric": cfg["best_metric"],
+            "best_commit": cfg["best_commit"],
+            "consecutive_discards": cfg["consecutive_discards"],
+            "stop": cfg["rounds_run"] >= cfg["rounds_cap"] or cfg["consecutive_discards"] >= 8,
+        }
 
     if any(r.metric is None for r in runs):
         failed = next(r for r in runs if r.metric is None)
@@ -491,8 +572,9 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
 
     if (better and not bloat_hack) or cleanup_win:
         status = "keep"
-        if better:
-            cfg["best_metric"] = mean_metric
+        # best_metric is the kept commit's own score, so handoff and later rounds
+        # compare against the current champion (a cleanup win can sit inside the noise band).
+        cfg["best_metric"] = mean_metric
         cfg["best_commit"] = cand_sha
         cfg["consecutive_discards"] = 0
         reason = "cleanup_win" if (cleanup_win and not better) else "metric_gain"
@@ -532,20 +614,46 @@ def handoff_optimization(
     verify_eval_integrity(work_dir, cfg)
 
     heldout_metric: float | None = None
+    heldout_base: float | None = None
+    heldout_regressed = False
     if heldout_cmd:
-        ho_res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
-        check_opt(
-            ho_res.metric is not None,
-            f"Heldout evaluation failed or emitted no 'metric: <float>' line:\n{ho_res.log_tail}",
+        check_opt(not tracked_changes(work_dir), "Commit or discard tracked edits before the heldout check")
+
+        def _heldout(label: str) -> float:
+            res = run_eval_once(work_dir, heldout_cmd, int(cfg["timeout_sec"]), write_run_log=False)
+            mutated = tracked_changes(work_dir)
+            if mutated:
+                run_git_cmd(work_dir, "reset", "--hard", "HEAD")
+                raise OptimizeError(f"Heldout command changed tracked files at {label}: {mutated}")
+            check_opt(
+                res.metric is not None,
+                f"Heldout evaluation at {label} failed or emitted no 'metric: <float>' line:\n{res.log_tail}",
+            )
+            return float(res.metric)
+
+        heldout_metric = _heldout("HEAD")
+        # Score the same heldout command on the baseline commit, so overfitting shows as a drop.
+        branch_ref = run_git_cmd(work_dir, "rev-parse", "--abbrev-ref", "HEAD")
+        head_sha = run_git_cmd(work_dir, "rev-parse", "HEAD")
+        run_git_cmd(work_dir, "checkout", "-q", "--detach", str(cfg["base_commit"]))
+        try:
+            heldout_base = _heldout("baseline")
+        finally:
+            run_git_cmd(work_dir, "checkout", "-q", branch_ref if branch_ref != "HEAD" else head_sha)
+        heldout_regressed = is_strictly_better(
+            heldout_base, heldout_metric, str(cfg["direction"]), float(cfg["noise_floor"])
         )
-        heldout_metric = float(ho_res.metric)
 
     rows = read_tsv_rows(work_dir / "results.tsv")
     keeps = [r for r in rows if r.get("status") == "keep" and r.get("description") != "baseline"]
     discards = [r for r in rows if r.get("status") in ("discard", "crash")]
     diff_stat = run_git_cmd(work_dir, "diff", f"{cfg['base_commit']}..HEAD", "--stat")
 
-    heldout_note = f" | Heldout: {heldout_metric:.6f}" if heldout_metric is not None else ""
+    heldout_note = (
+        f" | Heldout: {heldout_base:.6f} -> {heldout_metric:.6f}{' REGRESSED' if heldout_regressed else ''}"
+        if heldout_metric is not None and heldout_base is not None
+        else ""
+    )
     lines = [
         f"# HANDOFF: {cfg['slug']} (Round {cfg['rounds_run']}/{cfg['rounds_cap']})",
         f"- Goal: {cfg['goal']} ({cfg['direction']} is better)",
@@ -570,19 +678,32 @@ def handoff_optimization(
         "baseline_metric": cfg["baseline_metric"],
         "best_metric": cfg["best_metric"],
         "heldout_metric": heldout_metric,
+        "heldout_baseline_metric": heldout_base,
+        "heldout_regressed": heldout_regressed,
         "rounds_run": cfg["rounds_run"],
         "keeps_count": len(keeps),
         "diff_stat": diff_stat,
     }
 
-    if emit_pawl_plan:
-        ui_target = any(ext in str(cfg["target_glob"]).lower() for ext in (".html", ".htm", ".css", ".tsx", ".jsx"))
+    if emit_pawl_plan and heldout_regressed:
+        # Overfit: the heldout score got worse than the baseline, so this winner is not promoted.
+        result["pawl_plan_skipped"] = "heldout regressed against the baseline; pick an earlier keep from results.tsv"
+    elif emit_pawl_plan:
+        ui_exts = (".html", ".htm", ".css", ".tsx", ".jsx", ".vue", ".svelte")
+        target_files = [
+            f for f in run_git_cmd(work_dir, "ls-files").splitlines() if matches_target_glob(f, str(cfg["target_glob"]))
+        ]
+        ui_target = any(ext in str(cfg["target_glob"]).lower() for ext in ui_exts) or any(
+            f.lower().endswith(ui_exts) for f in target_files
+        )
         acceptance = [
             f"Locked grader ({cfg['eval_file']} sha256:{cfg['eval_sha256'][:12]}) reproduces metric {cfg['best_metric']:.6f} from baseline {cfg['baseline_metric']:.6f}",
             f"Net diff {cfg['base_commit'][:7]}..{cfg['best_commit'][:7]} modifies only {cfg['target_glob']} with zero hardcoded eval bypasses",
         ]
-        if heldout_metric is not None:
-            acceptance.append(f"Unseen heldout verification passes at metric {heldout_metric:.6f} without overfitting")
+        if heldout_metric is not None and heldout_base is not None:
+            acceptance.append(
+                f"Unseen heldout metric {heldout_metric:.6f} does not regress against baseline {heldout_base:.6f}"
+            )
         pawl_plan: dict[str, Any] = {
             "title": f"Promote ratchet-optimize winner for {cfg['slug']} ({cfg['baseline_metric']:.4f} -> {cfg['best_metric']:.4f})",
             "reference": f"Baseline commit {cfg['base_commit'][:12]} and locked evaluator {cfg['eval_file']}",

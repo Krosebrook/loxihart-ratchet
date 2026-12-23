@@ -557,6 +557,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
         # A host may install the ratchet skill on its own; the Pawl Ledger tools must still load.
         solo = Path(self.tmp.name) / "solo-skills" / "ratchet"
         shutil.copytree(SCRIPT_DIR.parent, solo, ignore=shutil.ignore_patterns("__pycache__"))
+        # An unrelated optimize.py on the import path must not be mistaken for ratchet-optimize.
+        (solo / "scripts" / "optimize.py").write_text("raise SystemExit('decoy optimize imported')\n", encoding="utf-8")
         proc = subprocess.run(
             [sys.executable, "-B", str(solo / "scripts" / "pawl_mcp.py"), "--self-test"],
             capture_output=True,

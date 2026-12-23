@@ -118,10 +118,135 @@ class RatchetOptimizeTests(unittest.TestCase):
         eval_path.write_text("print('metric: 999.0')\n", encoding="utf-8")
         forged = optimize.sha256_file(eval_path)
         (work_dir / ".eval.sha256").write_text(f"{forged}  eval.py\n", encoding="utf-8")
-        with self.assertRaisesRegex(optimize.OptimizeError, "outside"):
+        with self.assertRaisesRegex(optimize.OptimizeError, "differs from the base commit"):
             optimize.step_optimization(str(work_dir), "forge the grader")
         self.assertEqual(self._head(work_dir), base)
-        self.assertEqual(eval_path.read_text(encoding="utf-8"), EVAL_PY)
+
+    # Codex review on PR 14 (af24f9f): one test per finding, each fails on that commit.
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX-only")
+    def test_timeout_kills_child_that_outlives_the_evaluator(self) -> None:
+        import time
+        (self.repo / "slow.py").write_text(
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            "print('metric: 1.0')\n",
+            encoding="utf-8",
+        )
+        started = time.monotonic()
+        result = optimize.run_eval_once(self.repo, f'"{Path(sys.executable).as_posix()}" slow.py', timeout_sec=1)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertTrue(result.timed_out)
+
+    def test_baseline_uses_the_same_seeds_as_candidates(self) -> None:
+        # Seeded runs score 5.0, an unseeded run scores 1.0; an untouched edit must not read as a gain.
+        (self.repo / "eval.py").write_text(
+            "import os\nprint('metric: ' + ('5.0' if 'AUTORESEARCH_SEED' in os.environ else '1.0'))\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "seeded eval"], check=True)
+        work_dir = self._init(seeds=2)
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["baseline_metric"], 5.0)
+        (work_dir / "target.txt").write_text("1.0\n\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "no-op edit")["status"], "discard")
+
+    def test_step_rejects_evaluator_that_rewrites_tracked_files(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "Path('target.txt').write_text('0.0\\n', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "mutating eval"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "changed tracked files"):
+            self._init()
+
+    def test_cleanup_win_records_the_kept_commits_metric(self) -> None:
+        (self.repo / "target.txt").write_text("100.0\nextra\nlines\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "longer target"], check=True)
+        work_dir = self._init(noise_floor=2.0)
+        (work_dir / "target.txt").write_text("99.0\n", encoding="utf-8")
+        kept = optimize.step_optimization(str(work_dir), "shorter, slightly lower")
+        self.assertEqual((kept["status"], kept["reason"]), ("keep", "cleanup_win"))
+        self.assertEqual(kept["best_metric"], 99.0)
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes only")
+    def test_read_only_lock_keeps_the_evaluators_execute_bit(self) -> None:
+        (self.repo / "eval.py").chmod(0o755)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "exec eval"], check=True)
+        work_dir = self._init()
+        self.assertTrue(os.access(work_dir / "eval.py", os.X_OK))
+        status = subprocess.check_output(["git", "-C", str(work_dir), "status", "--porcelain"], text=True)
+        self.assertEqual(status.strip(), "")
+
+    def test_handoff_marks_html_target_as_ui_with_default_glob(self) -> None:
+        (self.repo / "target.txt").unlink()
+        (self.repo / "eval.py").write_text("print('metric: 1.0')\n", encoding="utf-8")
+        (self.repo / "target.html").write_text("<p>hi</p>\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "html target"], check=True)
+        work_dir = self._init()
+        result = optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        plan = json.loads(Path(result["pawl_plan_path"]).read_text(encoding="utf-8"))
+        self.assertTrue(plan["ui"])
+
+    def test_default_command_handles_evaluator_path_with_space(self) -> None:
+        (self.repo / "test tools").mkdir()
+        subprocess.run(["git", "-C", str(self.repo), "mv", "eval.py", "test tools/eval.py"], check=True)
+        (self.repo / "test tools" / "eval.py").write_text(
+            "print('metric: 3.0')\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "spaced eval"], check=True)
+        work_dir = self._init(eval_file="test tools/eval.py")
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["baseline_metric"], 3.0)
+
+    # cubic and Graphify review on PR 14 (af24f9f).
+
+    def test_step_refuses_evaluator_edited_in_an_earlier_manual_commit(self) -> None:
+        # Commit an evaluator change outside step, forge the ignored lock, then step a target edit.
+        work_dir = self._init()
+        eval_path = work_dir / "eval.py"
+        eval_path.chmod(0o644)
+        eval_path.write_text("print('metric: 999.0')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(work_dir), "commit", "-qam", "sneak"], check=True)
+        (work_dir / ".eval.sha256").write_text(f"{optimize.sha256_file(eval_path)}  eval.py\n", encoding="utf-8")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "base commit"):
+            optimize.step_optimization(str(work_dir), "looks like a target edit")
+
+    def test_non_finite_metric_counts_as_a_crash(self) -> None:
+        (self.repo / "eval.py").write_text("print('metric: 1e9999')\n", encoding="utf-8")
+        result = optimize.run_eval_once(self.repo, f'"{Path(sys.executable).as_posix()}" eval.py', timeout_sec=30)
+        self.assertIsNone(result.metric)
+
+    def test_init_rejects_non_finite_noise_floor(self) -> None:
+        with self.assertRaisesRegex(optimize.OptimizeError, "noise_floor"):
+            self._init(noise_floor=float("nan"))
+
+    def test_init_leaves_primary_checkout_clean(self) -> None:
+        self._init()
+        status = subprocess.check_output(["git", "-C", str(self.repo), "status", "--porcelain"], text=True)
+        self.assertEqual(status.strip(), "")
+
+    def test_handoff_withholds_plan_when_heldout_regresses_against_baseline(self) -> None:
+        # Heldout reads heldout.txt minus the target: improving the target makes heldout worse.
+        (self.repo / "heldout.py").write_text(
+            "from pathlib import Path\n"
+            "t = float(Path('target.txt').read_text().split()[0])\n"
+            "print(f'metric: {10.0 - t}')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(self.repo), "add", "heldout.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "heldout"], check=True)
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        cmd = f'"{Path(sys.executable).as_posix()}" heldout.py'
+        result = optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertTrue(result["heldout_regressed"])
+        self.assertEqual(result["heldout_baseline_metric"], 9.0)
+        self.assertNotIn("pawl_plan_path", result)
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "5.0\n")
 
 if __name__ == "__main__":
     unittest.main()

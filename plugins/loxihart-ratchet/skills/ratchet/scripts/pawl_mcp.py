@@ -11,6 +11,7 @@ and batch dispatch.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import io
 import json
 from pathlib import Path
@@ -19,19 +20,30 @@ from typing import Any
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 OPTIMIZE_DIR = SCRIPT_DIR.parent.parent / "ratchet-optimize" / "scripts"
-# ratchet's own folder goes first and ratchet-optimize's last, so a module in the
-# sibling skill can never shadow checkpoint or any other ratchet module.
+# Only ratchet's own folder goes on sys.path, so nothing in the sibling skill can
+# shadow checkpoint or any other ratchet module.
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
-if OPTIMIZE_DIR.is_dir() and str(OPTIMIZE_DIR) not in sys.path:
-    sys.path.append(str(OPTIMIZE_DIR))
 
 import checkpoint  # noqa: E402
 
-try:
-    import optimize  # noqa: E402
-except ImportError:  # ratchet-optimize not installed beside ratchet: keep the Pawl Ledger tools working
-    optimize = None
+
+
+def _load_optimize() -> Any:
+    """Load optimize.py from the sibling ratchet-optimize skill only, never another module named optimize."""
+    path = OPTIMIZE_DIR / "optimize.py"
+    if not path.is_file():
+        return None  # ratchet-optimize not installed beside ratchet: keep the Pawl Ledger tools working
+    spec = importlib.util.spec_from_file_location("_ratchet_optimize", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module  # dataclasses resolve their module through sys.modules
+    spec.loader.exec_module(module)
+    return module
+
+
+optimize = _load_optimize()
 
 SERVER_NAME = "loxihart-ratchet-pawl"
 SERVER_VERSION = "1.1.0"

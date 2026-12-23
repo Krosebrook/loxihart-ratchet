@@ -13,14 +13,14 @@ Direction: `<higher|lower>` is better | Cap: `<rounds>` rounds | Timeout: `60s`
 
 ## Scope Boundaries
 - Mutable files: ONLY `<target-glob>`
-- Immutable files: `eval.py` (locked in `.eval.sha256`), fixtures, heldout data, and dependency manifests
+- Immutable files: `eval.py` (locked in `.eval.sha256` and checked against the baseline commit). `optimize.py` enforces only the target glob, so keep fixtures, heldout data, and dependency manifests outside `<target-glob>`; any edit to them is then reverted as out of scope.
 - Simplicity rule: Equal metric with deleted lines wins (`cleanup_win`). Gain `< 0.2%` adding `>= 20` net lines loses (`bloat_hack_rejected`).
 
 ## Loop Discipline
 1. Read `results.tsv` and failure tails from `run.log`.
 2. Form one falsifiable hypothesis and edit ONLY `<target-glob>`.
-3. Run `optimize.py step --work-dir <worktree> --hypothesis "<hypothesis>"`.
-4. Never inspect heldout cases until `optimize.py handoff --heldout-cmd ...` runs at completion.
+3. Run `python3 -B <skill-dir>/scripts/optimize.py step --work-dir <worktree> --hypothesis "<hypothesis>"`.
+4. Never inspect heldout cases until `python3 -B <skill-dir>/scripts/optimize.py handoff --heldout-cmd ...` runs at completion.
 ```
 
 ## 2. Tech / CLI Mode: `eval.py` Grader Contract

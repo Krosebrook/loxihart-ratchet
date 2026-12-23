@@ -52,7 +52,7 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 What `scripts/validate.py` blocks automatically:
 
-- Version, plugin name, or MIT license drift across `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/marketplace.json`, and all six `SKILL.md` frontmatter blocks.
+- Version, plugin name, or MIT license drift across `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.claude-plugin/marketplace.json`, and all seven `SKILL.md` frontmatter blocks.
 - Missing MIT copyright attribution (`Jesus Leon` and `Kyle Rosebrook`) across all 8 `LICENSE` files.
 - Cross-brand or legacy upstream token bleed enforced by `FORBIDDEN_BRAND_TOKENS` in `scripts/validate.py`.
 - Any GitHub Action in `.github/workflows-ready/*.yml` not pinned to a full 40-character commit SHA.
@@ -113,7 +113,7 @@ git commit -m "chore(ratchet): attach signed Pawl receipt for auth-rls-lock"
 When shipping a future release (`1.1.0` or `1.0.1`):
 
 1. Update `"version"` in `plugins/loxihart-ratchet/.claude-plugin/plugin.json` and `plugins/loxihart-ratchet/.codex-plugin/plugin.json`.
-2. Update `metadata.version` in all six `plugins/loxihart-ratchet/skills/*/SKILL.md` files and `SERVER_VERSION` in `pawl_mcp.py`.
+2. Update `metadata.version` in all seven `plugins/loxihart-ratchet/skills/*/SKILL.md` files and `SERVER_VERSION` in `pawl_mcp.py`.
 3. Update the version badge in `README.md` and add a dated entry at the top of `CHANGELOG.md`.
 4. Run `scripts/validate.py` and the `unittest` suite (`0` failures), merge via PR into `main`, and tag the selected version:
 

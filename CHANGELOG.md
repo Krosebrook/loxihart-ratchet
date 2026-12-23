@@ -5,6 +5,9 @@
 - Added the `ratchet-optimize` skill: bounded scalar-metric optimization loops in an isolated `.ratchet/worktrees/<slug>` worktree with a SHA-256-locked evaluator, target-scope enforcement, noise floors, and a `pawl-plan.json` handoff into a Pawl Ledger checkpoint.
 - MCP server exposes three more tools (`pawl_optimize_init`, `pawl_optimize_step`, `pawl_optimize_handoff`); they are omitted when `ratchet-optimize` is not installed beside `ratchet`.
 - Scope enforcement counts both sides of a rename, and `init` refuses a target glob that also matches the evaluator.
+- Anti-cheat hardening from review: symlinked targets, evaluator edits committed outside `step`, evaluator-time writes to tracked files and non-finite metrics are all rejected; the evaluator is checked against the baseline commit, not only the writable lock file.
+- Baseline Run 0 uses the same seeds as candidates; `best_metric` always records the kept commit's own score; timeouts kill evaluator child processes; the evaluator keeps its execute bit; paths with spaces work in the default command.
+- `handoff --heldout-cmd` scores the heldout command on the baseline too and writes no `pawl-plan.json` when heldout regresses; the plan's `ui` flag follows the actual target files.
 
 ## 1.0.0 (2026-12-10)
 

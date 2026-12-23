@@ -31,8 +31,8 @@ See [Autoresearch and Guided Scorecard Contracts](references/autoresearch-contra
 ## CLI / MCP optimization protocol
 
 1. **Initialize isolated worktree and lock grader (`init` / `pawl_optimize_init`)**:
-   - Resolve this skill directory to an absolute path and run `python3 -B <skill-dir>/scripts/optimize.py init --project <git-root> --slug <kebab-slug> --goal "<goal>" --target "<glob>" --eval-file eval.py --direction <higher|lower> --rounds 50`.
-   - `init` creates `.ratchet/worktrees/<slug>`, adds `results.tsv`, `run.log`, `HANDOFF.md`, `.eval.sha256`, and `.scalar_config.json` to `.gitignore`, computes `.eval.sha256` over `eval.py`, sets POSIX read-only permissions, and records Baseline `Run 0`.
+   - Resolve this skill directory to an absolute path and run `python3 -B <skill-dir>/scripts/optimize.py init --project <git-root> --slug <kebab-slug> --goal "<goal>" --target "<glob>" --eval-file eval.py --eval-cmd "<EVAL_CMD>" --direction <higher|lower> --rounds 50` (leave out `--eval-cmd` only when the default `python -B eval.py` is the confirmed command).
+   - `init` creates `.ratchet/worktrees/<slug>`, adds `results.tsv`, `run.log`, `HANDOFF.md`, `.eval.sha256`, and `.scalar_config.json` to `.gitignore`, computes `.eval.sha256` over `eval.py`, removes its write permission on POSIX, adds `.ratchet/` to the project's local `.git/info/exclude`, and records Baseline `Run 0` with the same seeds used for every candidate.
 2. **Confirm once, then iterate autonomously (`step` / `pawl_optimize_step`)**:
    - Form one falsifiable hypothesis per round and edit ONLY files matching `--target` inside the worktree. Never add unapproved package dependencies or hardcode lookup answers.
    - Run `python3 -B <skill-dir>/scripts/optimize.py step --work-dir <worktree> --hypothesis "<short hypothesis>"`.
@@ -43,5 +43,5 @@ See [Autoresearch and Guided Scorecard Contracts](references/autoresearch-contra
    - Keep `program.md` and `eval.py` stable at the start of the prompt prefix and do not toggle reasoning effort mid-run.
    - Every 15-20 rounds, run `handoff` to write a 15-line untracked `HANDOFF.md` packet (baseline vs. best metric, recent keeps, dead ends) and continue in a fresh session instead of compacting mid-loop.
 4. **Verify unseen heldout cases and promote to Pawl Ledger**:
-   - When stopped, run `handoff --heldout-cmd "<heldout-command>" --emit-pawl-plan`. If heldout regresses while train improved, report overfitting and roll back to the best non-overfit `keep` commit in `results.tsv`.
+   - When stopped, run `handoff --heldout-cmd "<heldout-command>" --emit-pawl-plan`. `handoff` scores the heldout command on the current best commit and on the baseline commit. If heldout regresses against the baseline, it reports `heldout_regressed: true` and writes no `pawl-plan.json`: report overfitting to the user, check out an earlier `keep` commit from `results.tsv` in the worktree, and run the heldout command there yourself before promoting anything.
    - Apply the winning `<base>..HEAD` patch to the main working tree and run a standard Pawl Ledger checkpoint (`ratchet`) using the emitted `pawl-plan.json` so `review-a` and `review-b` audit the final diff for reward hacking before human `approval`, `close`, and `attest`.
