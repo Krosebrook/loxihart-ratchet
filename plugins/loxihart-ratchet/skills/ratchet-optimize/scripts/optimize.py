@@ -400,25 +400,40 @@ def init_optimization(
     same = os.path.samefile(top, repo_root) if (top.exists() and repo_root.exists()) else (top == repo_root)
     check_opt(same, "--project must point directly to the Git repository root")
 
-    # ls-files -s -z emits "<mode> <sha> <stage>\t<path>" per tracked entry.
-    tracked = [
-        (entry.split(" ", 1)[0], entry.split("\t", 1)[1])
-        for entry in git_z(repo_root, "ls-files", "-s", "-z")
-        if "\t" in entry
-    ]
+    # The worktree is built from HEAD, and an in-place run uses the index, so check both.
+    # ls-tree -r -z emits "<mode> <type> <sha>\t<path>"; ls-files -s -z emits "<mode> <sha> <stage>\t<path>".
+    tracked = sorted(
+        {
+            (entry.split(" ", 1)[0], entry.split("\t", 1)[1])
+            for args in (("ls-tree", "-r", "-z", "HEAD"), ("ls-files", "-s", "-z"))
+            for entry in git_z(repo_root, *args)
+            if "\t" in entry
+        }
+    )
     # A target that is already a symlink lets the evaluator read a file the scope check never sees.
-    linked_targets = [path for mode, path in tracked if mode == "120000" and matches_target_glob(path, target_glob)]
+    linked_targets = sorted(
+        {path for mode, path in tracked if mode == "120000" and matches_target_glob(path, target_glob)}
+    )
     check_opt(not linked_targets, f"Target paths are symlinks, which the scope check cannot follow: {linked_targets}")
     # A symlinked evaluator would be hashed at its destination here but compared as a link blob later.
-    eval_norm = posixpath.normpath(eval_file.replace("\\", "/"))
+    # A backslash separates paths only on Windows; on POSIX it is part of the file name.
+    eval_rel = eval_file.replace("\\", "/") if os.name == "nt" else eval_file
+    eval_key = os.path.normcase(posixpath.normpath(eval_rel))
     check_opt(
-        not any(mode == "120000" and path == eval_norm for mode, path in tracked),
+        not any(mode == "120000" and os.path.normcase(path) == eval_key for mode, path in tracked),
         f"Evaluator '{eval_file}' is a symlink; point --eval-file at the real grader file",
     )
-    # Run state is written at the worktree root; a tracked file with the same name would be dirtied
-    # by Run 0 and then dragged into every candidate commit as an out-of-scope change.
-    artifact_names = {name for name in GITIGNORE_LINES if not name.endswith("/")}
-    clashes = sorted(path for _mode, path in tracked if path in artifact_names)
+    # Run state is written at the worktree root; a tracked file or folder with the same name would be
+    # dirtied by Run 0 and dragged into every candidate commit. Compare case-insensitively, because the
+    # names collide once the repo is checked out on Windows or macOS.
+    artifact_keys = {name.casefold() for name in GITIGNORE_LINES if not name.endswith("/")}
+    clashes = sorted(
+        {
+            path
+            for _mode, path in tracked
+            if path.casefold() in artifact_keys or path.split("/", 1)[0].casefold() in artifact_keys
+        }
+    )
     check_opt(not clashes, f"Project already tracks files that ratchet-optimize writes at the repo root: {clashes}")
 
     resolved_eval_cmd = eval_cmd or f'"{Path(sys.executable).as_posix()}" -B "{eval_file}"'

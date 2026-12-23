@@ -332,5 +332,41 @@ class RatchetOptimizeTests(unittest.TestCase):
             self._init()
         self.assertFalse((self.repo / ".ratchet" / "worktrees" / "climb").exists())
 
+    def _commit_paths(self, *rel_paths: str) -> None:
+        for rel in rel_paths:
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("kept by the project\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "project files"], check=True)
+
+    def test_init_refuses_artifact_clash_hidden_by_a_staged_deletion(self) -> None:
+        # The worktree is built from HEAD, so a deletion staged only in the index must not hide the clash.
+        self._commit_paths("results.tsv")
+        subprocess.run(["git", "-C", str(self.repo), "rm", "-q", "--cached", "results.tsv"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "results.tsv"):
+            self._init()
+
+    def test_init_refuses_artifact_clash_that_differs_only_in_case(self) -> None:
+        # Results.tsv and results.tsv are the same file once the repo is checked out on Windows or macOS.
+        self._commit_paths("Results.tsv")
+        with self.assertRaisesRegex(optimize.OptimizeError, "Results.tsv"):
+            self._init()
+
+    def test_init_refuses_tracked_directory_named_like_an_artifact(self) -> None:
+        self._commit_paths("results.tsv/old")
+        with self.assertRaisesRegex(optimize.OptimizeError, "results.tsv/old"):
+            self._init()
+
+    @unittest.skipIf(os.name == "nt", "a backslash is a separator on Windows and symlinks need extra privileges")
+    def test_init_refuses_symlinked_evaluator_whose_name_has_a_backslash(self) -> None:
+        (self.repo / "graders").mkdir()
+        (self.repo / "graders" / "real_eval.py").write_text(EVAL_PY, encoding="utf-8")
+        os.symlink("graders/real_eval.py", self.repo / "ev\\al.py")
+        subprocess.run(["git", "-C", str(self.repo), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "backslash evaluator"], check=True)
+        with self.assertRaisesRegex(optimize.OptimizeError, "symlink"):
+            self._init(eval_file="ev\\al.py")
+
 if __name__ == "__main__":
     unittest.main()
