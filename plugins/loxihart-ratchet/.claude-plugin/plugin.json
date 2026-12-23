@@ -1,7 +1,7 @@
 {
   "name": "loxihart-ratchet",
-  "version": "1.0.0",
-  "description": "Pawl Ledger checkpoint governance for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills.",
+  "version": "1.1.0",
+  "description": "Pawl Ledger checkpoint governance and scalar autoresearch optimization for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills.",
   "author": {
     "name": "Loxihart",
     "url": "https://github.com/Krosebrook"
@@ -12,6 +12,7 @@
   "keywords": [
     "agent-skills",
     "ratchet",
+    "autoresearch",
     "pawl-ledger",
     "loxihart",
     "code-review",
