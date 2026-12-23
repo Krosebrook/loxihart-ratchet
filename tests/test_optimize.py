@@ -695,6 +695,63 @@ class RatchetOptimizeTests(unittest.TestCase):
         cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
         self.assertEqual(cfg["baseline_metric"], 1.0)
 
+    @unittest.skipIf(os.name == "nt", "the branch name below is a POSIX shell injection")
+    def test_recovery_command_quotes_a_branch_name_with_shell_characters(self) -> None:
+        branch = "topic;touch${IFS}pwned;#"
+        subprocess.run(["git", "-C", str(self.repo), "checkout", "-qb", branch], check=True)
+        (self.repo / "eval.py").write_text("print('no metric here')\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "silent eval"], check=True)
+        with self.assertRaises(optimize.OptimizeError) as ctx:
+            self._init(in_place=True)
+        command = str(ctx.exception).split("first run: ", 1)[1].splitlines()[0]
+        subprocess.run(command, shell=True, check=True, capture_output=True, cwd=self.tmp.name)
+        self.assertFalse((Path(self.tmp.name) / "pwned").exists())
+        current = subprocess.check_output(["git", "-C", str(self.repo), "rev-parse", "--abbrev-ref", "HEAD"], text=True)
+        self.assertEqual(current.strip(), branch)
+
+    def test_in_place_recovery_lists_files_the_baseline_evaluator_left(self) -> None:
+        (self.repo / "eval.py").write_text(
+            EVAL_PY + "Path('out.txt').write_text('x', encoding='utf-8')\n", encoding="utf-8"
+        )
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "eval leaves output"], check=True)
+        with self.assertRaises(optimize.OptimizeError) as ctx:
+            self._init(in_place=True)
+        message = str(ctx.exception)
+        leftovers = message.split("which hold this failed run's state: ", 1)[1].splitlines()[0].split(", ")
+        self.assertIn("out.txt", leftovers)
+        command = message.split("first run: ", 1)[1].splitlines()[0]
+        subprocess.run(command, shell=True, check=True, capture_output=True)
+        aside = Path(self.tmp.name) / "aside"
+        aside.mkdir()
+        for name in leftovers:
+            shutil.move(str(self.repo / name), str(aside / name))
+        os.chmod(self.repo / "eval.py", 0o644)
+        (self.repo / "eval.py").write_text(EVAL_PY, encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qam", "working eval"], check=True)
+        work_dir = self._init(in_place=True)
+        self.assertEqual(json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))["baseline_metric"], 1.0)
+
+    def test_step_refuses_a_linked_config_before_committing_the_candidate(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        os.link(work_dir / ".scalar_config.json", Path(self.tmp.name) / "config-copy.json")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "hard link"):
+            optimize.step_optimization(str(work_dir), "raise")
+        self.assertEqual(self._head(work_dir), best)
+        self.assertEqual((work_dir / "target.txt").read_text(encoding="utf-8"), "2.0\n")
+
+    def test_unreadable_config_still_removes_an_earlier_promotion_plan(self) -> None:
+        work_dir = self._init()
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        self.assertTrue((work_dir / "pawl-plan.json").is_file())
+        (work_dir / ".scalar_config.json").write_text("{not json", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            optimize.handoff_optimization(str(work_dir), emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
     def test_scope_rejection_after_an_outside_commit_restores_the_recorded_best_commit(self) -> None:
         work_dir = self._init()
         best = self._head(work_dir)

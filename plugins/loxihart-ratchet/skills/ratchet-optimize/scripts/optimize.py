@@ -207,6 +207,11 @@ def sanitize_tsv_text(text: str) -> str:
     return " ".join(cleaned.split())[:140]
 
 
+def shell_command(args: list[str]) -> str:
+    """Quote a command for the user's shell, so branch names and paths reach git as plain text."""
+    return subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
+
+
 def linked_path_problem(path: Path) -> str | None:
     """Writing through a symlink or into a hard-linked file changes another file, possibly outside the repo."""
     if path.is_symlink():
@@ -618,7 +623,11 @@ def init_optimization(
         start_ref = run_git_cmd(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
         if start_ref == "HEAD":
             start_ref = run_git_cmd(repo_root, "rev-parse", "HEAD")
-        recovery = f"git -C \"{repo_root}\" checkout {start_ref} && git -C \"{repo_root}\" branch -D {branch}"
+        recovery = (
+            shell_command(["git", "-C", str(repo_root), "checkout", start_ref])
+            + " && "
+            + shell_command(["git", "-C", str(repo_root), "branch", "-D", branch])
+        )
         # -B would silently move an existing branch and orphan an earlier experiment's commits.
         existing = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"],
@@ -645,7 +654,11 @@ def init_optimization(
             with exclude.open("a", encoding="utf-8") as handle:
                 handle.write(("\n" if existing_ex and existing_ex[-1].strip() else "") + ".ratchet/\n")
         run_git_cmd(repo_root, "worktree", "add", "-b", branch, str(wt_dir))
-        recovery = f"git -C \"{repo_root}\" worktree remove --force \"{wt_dir}\" && git -C \"{repo_root}\" branch -D {branch}"
+        recovery = (
+            shell_command(["git", "-C", str(repo_root), "worktree", "remove", "--force", str(wt_dir)])
+            + " && "
+            + shell_command(["git", "-C", str(repo_root), "branch", "-D", branch])
+        )
         work_dir = wt_dir
 
         src_eval = repo_root / eval_file
@@ -673,8 +686,8 @@ def init_optimization(
             pass
 
     base_commit = run_git_cmd(work_dir, "rev-parse", "HEAD")
+    untracked_before = set(untracked_files(work_dir))
     try:
-        untracked_before = set(untracked_files(work_dir))
         baseline_runs = run_eval_seeds(work_dir, resolved_eval_cmd, timeout_sec, seeds)
         mutated = tracked_changes(work_dir)
         if mutated:
@@ -703,6 +716,9 @@ def init_optimization(
             # out the original ref they show up as untracked and the clean-tree check stops the retry.
             # The checkout held none before init (checked above), so every one present is this run's.
             created = [n for n in GITIGNORE_LINES if not n.endswith("/") and os.path.lexists(work_dir / n)]
+            # Files the evaluator left (also after an interrupt or a tracked-file rewrite) stay untracked
+            # after the checkout too. They are listed to move aside, never deleted.
+            created += sorted(set(untracked_files(work_dir)) - untracked_before)
             if created:
                 steps += (
                     f"\nThen move these files out of {work_dir}, which hold this failed run's state: "
@@ -789,6 +805,11 @@ def step_optimization(work_dir_arg: str, hypothesis: str) -> dict[str, Any]:
         f"Untracked files outside '{cfg['target_glob']}' would be staged into the candidate: {stray}; "
         "remove them or add them to .gitignore, then run step again",
     )
+
+    # Check every run-state file the round writes before committing: a refusal after the commit
+    # would leave HEAD on a candidate that best_commit does not name.
+    for state_path in (cfg_path, work_dir / "results.tsv", work_dir / "run.log"):
+        refuse_linked_write(state_path)
 
     clean_hyp = sanitize_tsv_text(hypothesis)
     run_git_cmd(work_dir, "add", "-A")
@@ -928,10 +949,10 @@ def handoff_optimization(
     emit_pawl_plan: bool = False,
 ) -> dict[str, Any]:
     work_dir = Path(work_dir_arg).expanduser().resolve()
-    cfg_path = work_dir / ".scalar_config.json"
-    check_opt(cfg_path.is_file(), f"Missing .scalar_config.json in {work_dir}; run init first")
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     try:
+        cfg_path = work_dir / ".scalar_config.json"
+        check_opt(cfg_path.is_file(), f"Missing .scalar_config.json in {work_dir}; run init first")
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         return _handoff_checked(work_dir, cfg, heldout_cmd, emit_pawl_plan)
     except BaseException:
         if heldout_cmd or emit_pawl_plan:
