@@ -424,6 +424,11 @@ class RatchetOptimizeTests(unittest.TestCase):
             optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
         self.assertFalse((work_dir / "pawl-plan.json").exists())
 
+    def test_files_under_fails_closed_when_a_folder_cannot_be_read(self) -> None:
+        # os.walk skips unreadable folders silently; a skipped folder could hide heldout output.
+        with self.assertRaisesRegex(optimize.OptimizeError, "Could not list files"):
+            optimize.files_under(self.repo, "vanished/")
+
     def test_heldout_cache_named_like_bytecode_is_refused(self) -> None:
         # Evaluations run with PYTHONDONTWRITEBYTECODE, so a new .pyc is output the command wrote itself.
         self._assert_heldout_cache_refused("__pycache__/score.cpython-313.pyc")

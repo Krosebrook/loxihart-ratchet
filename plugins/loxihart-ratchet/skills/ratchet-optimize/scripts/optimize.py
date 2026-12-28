@@ -119,7 +119,12 @@ def files_under(work_dir: Path, rel_dir: str) -> list[str]:
     """Every file under `rel_dir` (as `rel_dir/...`, with / separators), plus the folder itself."""
     found = [rel_dir]
     base = work_dir / rel_dir
-    for root, dirs, files in os.walk(base, followlinks=False):
+
+    def fail(error: OSError) -> None:
+        # os.walk would otherwise skip the folder silently, and a skipped folder could hide output.
+        raise OptimizeError(f"Could not list files under {rel_dir}: {error}") from error
+
+    for root, dirs, files in os.walk(base, followlinks=False, onerror=fail):
         rel_root = Path(root).relative_to(work_dir).as_posix()
         dirs.sort()
         for name in sorted(files):
