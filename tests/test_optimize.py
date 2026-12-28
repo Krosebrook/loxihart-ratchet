@@ -353,7 +353,7 @@ class RatchetOptimizeTests(unittest.TestCase):
             "from pathlib import Path\n"
             f"cache = Path('{cache_path}')\n"
             "if not cache.exists():\n"
-            "    cache.parent.mkdir(exist_ok=True)\n"
+            "    cache.parent.mkdir(parents=True, exist_ok=True)\n"
             "    cache.write_text(str(10.0 - float(Path('target.txt').read_text().split()[0])))\n"
             "print(f'metric: {float(cache.read_text())}')\n"
         )
@@ -367,6 +367,27 @@ class RatchetOptimizeTests(unittest.TestCase):
     def test_heldout_cache_in_a_pycache_folder_is_refused(self) -> None:
         # Only bytecode is skipped there; a score file beside it is heldout output.
         self._assert_heldout_cache_refused("__pycache__/score.txt")
+
+    def test_heldout_cache_under_ratchet_worktrees_is_refused(self) -> None:
+        # Only an actual linked worktree there is skipped; a loose file is heldout output.
+        self._assert_heldout_cache_refused(".ratchet/worktrees/score.txt")
+
+    def test_in_place_heldout_skips_another_runs_linked_worktree(self) -> None:
+        # Another run's worktree under .ratchet/worktrees/ is not heldout output, even when it appears mid-run.
+        cmd = self._commit_heldout(
+            "import subprocess\n"
+            "from pathlib import Path\n"
+            "other = Path('.ratchet/worktrees/other')\n"
+            "if not other.exists():\n"
+            "    subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(other)], check=True)\n"
+            "print(f\"metric: {float(Path('target.txt').read_text().split()[0])}\")\n"
+        )
+        work_dir = self._init(in_place=True)
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        result = optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertTrue((work_dir / ".ratchet/worktrees/other/.git").is_file())
+        self.assertFalse(result.get("heldout_regressed"))
 
     def test_heldout_cache_named_like_bytecode_is_refused(self) -> None:
         # Evaluations run with PYTHONDONTWRITEBYTECODE, so a new .pyc is output the command wrote itself.

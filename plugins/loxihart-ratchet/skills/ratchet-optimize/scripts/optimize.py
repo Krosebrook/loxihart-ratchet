@@ -104,10 +104,25 @@ def nontracked_files(work_dir: Path) -> list[str]:
     state = {n for n in GITIGNORE_LINES if not n.endswith("/")}
     paths = []
     for path in git_z(work_dir, "ls-files", "-z", "--others"):
-        if path.startswith(".ratchet/worktrees/") or path in state:
+        if path in state or is_linked_worktree_entry(work_dir, path):
             continue
         paths.append(path)
     return paths
+
+
+def is_linked_worktree_entry(work_dir: Path, path: str) -> bool:
+    """True for `.ratchet/worktrees/<slug>/`, which git lists whole because it is a linked worktree.
+
+    Only that exact entry is skipped: a loose file under `.ratchet/worktrees/`, or a folder there that
+    is not a linked worktree (its `.git` is a file pointing back at the repository), is still output.
+    """
+    parts = path.rstrip("/").split("/")
+    return (
+        path.endswith("/")
+        and len(parts) == 3
+        and parts[:2] == [".ratchet", "worktrees"]
+        and (work_dir / path / ".git").is_file()
+    )
 
 
 def run_git_cmd(cwd: Path, *args: str) -> str:
