@@ -394,6 +394,12 @@ def run_eval_once(
         try:
             out_txt, _ = proc.communicate(timeout=timeout_sec)
             code = int(proc.returncode or 0)
+            if os.name != "nt":
+                # A worker that redirected its output lets communicate() return while it still runs,
+                # and it could change files after the score is taken. Stop the rest of the group.
+                # (Windows needs a Job Object for the same guarantee; taskkill cannot walk the tree
+                # from a leader that has already exited.)
+                terminate_process_tree(proc)
         except subprocess.TimeoutExpired:
             timed_out = True
             code = 124
@@ -567,7 +573,7 @@ def enforce_target_scope(
         entry.split("\t", 1)[1]
         for entry in git_z(work_dir, "ls-tree", "-r", "-z", "HEAD")
         if "\t" in entry
-        and entry.split(" ", 1)[0] == "120000"
+        and entry.split(" ", 1)[0] in ("120000", "160000")
         and (
             matches_target_glob(entry.split("\t", 1)[1], target_glob)
             or glob_can_match_under(entry.split("\t", 1)[1], target_glob)
@@ -575,7 +581,7 @@ def enforce_target_scope(
     )
     if linked:
         run_git_cmd(work_dir, "reset", "--hard", restore)
-        raise OptimizeError(f"Anti-cheat revert: target paths replaced by symlinks: {linked}")
+        raise OptimizeError(f"Anti-cheat revert: target paths replaced by symlinks or submodules: {linked}")
 
     added, deleted = 0, 0
     # Size is measured against the champion that best_metric belongs to, so earlier manual commits count.
@@ -683,7 +689,19 @@ def init_optimization(
     linked_targets += sorted(
         {path for mode, path in tracked if mode == "120000" and glob_can_match_under(path, target_glob)}
     )
-    check_opt(not linked_targets, f"Target paths are symlinks, which the scope check cannot follow: {linked_targets}")
+    # A submodule in scope cannot be reverted: a reset moves the gitlink but leaves its checkout at the
+    # rejected revision, so later rounds would start from a candidate that lost.
+    linked_targets += sorted(
+        {
+            path
+            for mode, path in tracked
+            if mode == "160000" and (matches_target_glob(path, target_glob) or glob_can_match_under(path, target_glob))
+        }
+    )
+    check_opt(
+        not linked_targets,
+        f"Target paths are symlinks or submodules, which the scope check cannot follow: {linked_targets}",
+    )
     # A symlinked evaluator would be hashed at its destination here but compared as a link blob later.
     # A backslash separates paths only on Windows; on POSIX it is part of the file name.
     eval_rel = eval_file.replace("\\", "/") if os.name == "nt" else eval_file

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -622,6 +623,57 @@ class RatchetOptimizeTests(unittest.TestCase):
         self._commit_paths("graders/readme.txt")
         with self.assertRaisesRegex(optimize.OptimizeError, "also matches the evaluator"):
             self._init(eval_file="graders/../eval.py", target_glob="eval.*")
+
+    def _commit_gitlink(self, repo: Path, rel: str) -> None:
+        # A checked-out repository committed inside another is recorded as a gitlink, as a submodule is.
+        nested = repo / rel
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", str(nested)], check=True)
+        (nested / "lib.txt").write_text("1.0\n", encoding="utf-8")
+        for args in (
+            ["add", "lib.txt"],
+            ["-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "lib"],
+        ):
+            subprocess.run(["git", "-C", str(nested), *args], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", rel], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-qm", "submodule target"], check=True)
+
+    def test_init_refuses_a_submodule_inside_the_target_scope(self) -> None:
+        # Rejecting a candidate resets the gitlink but not the submodule checkout, so later rounds
+        # would start from the rejected revision.
+        self._commit_gitlink(self.repo, "target.lib")
+        with self.assertRaisesRegex(optimize.OptimizeError, "submodule"):
+            self._init()
+
+    def test_step_reverts_a_submodule_added_inside_the_target_scope(self) -> None:
+        work_dir = self._init()
+        best = self._head(work_dir)
+        self._commit_gitlink(work_dir, "target.lib")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, "submodule"):
+            optimize.step_optimization(str(work_dir), "pin a library revision")
+        self.assertEqual(self._head(work_dir), best)
+
+    @unittest.skipIf(os.name == "nt", "Windows worker cleanup needs Job Objects (one of Kyle's design calls)")
+    def test_worker_left_by_a_successful_evaluation_is_stopped(self) -> None:
+        # The evaluator exits 0 at once; a detached child sleeps, then would write a file after the
+        # score was accepted.
+        late = self.repo / "late.txt"
+        script = self.repo / "spawn_eval.py"
+        script.write_text(
+            "import subprocess, sys\n"
+            "subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(1.5); open(\"late.txt\", \"w\").write(\"0\")'], "
+            "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "print('metric: 2.0')\n",
+            encoding="utf-8",
+        )
+        result = optimize.run_eval_once(
+            self.repo, f'"{Path(sys.executable).as_posix()}" spawn_eval.py', timeout_sec=30, write_run_log=False
+        )
+        self.assertEqual(result.metric, 2.0)
+        time.sleep(3)
+        self.assertFalse(late.exists(), "a worker the evaluator started kept running after the score was taken")
 
     @unittest.skipIf(os.name == "nt", "a colon cannot appear in a Windows file name")
     def test_posix_evaluator_name_that_looks_like_a_drive_is_accepted(self) -> None:
