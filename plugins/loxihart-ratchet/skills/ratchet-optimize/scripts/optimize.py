@@ -645,7 +645,7 @@ def init_optimization(
     eval_file = posixpath.normpath(raw_eval)
     check_opt(
         not posixpath.isabs(eval_file)
-        and not PureWindowsPath(raw_eval).drive
+        and (os.name != "nt" or not PureWindowsPath(raw_eval).drive)
         and eval_file != ".."
         and not eval_file.startswith("../"),
         f"--eval-file must name a file inside the repository, relative to its root: '{raw_eval}'",

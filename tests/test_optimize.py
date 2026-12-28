@@ -623,6 +623,15 @@ class RatchetOptimizeTests(unittest.TestCase):
         with self.assertRaisesRegex(optimize.OptimizeError, "also matches the evaluator"):
             self._init(eval_file="graders/../eval.py", target_glob="eval.*")
 
+    @unittest.skipIf(os.name == "nt", "a colon cannot appear in a Windows file name")
+    def test_posix_evaluator_name_that_looks_like_a_drive_is_accepted(self) -> None:
+        # On POSIX "C:eval.py" is an ordinary file name, not a drive-relative path.
+        subprocess.run(["git", "-C", str(self.repo), "mv", "eval.py", "C:eval.py"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "colon eval"], check=True)
+        work_dir = self._init(eval_file="C:eval.py")
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["eval_file"], "C:eval.py")
+
     def test_init_refuses_an_evaluator_path_outside_the_repository(self) -> None:
         with self.assertRaisesRegex(optimize.OptimizeError, "inside the repository"):
             self._init(eval_file="../eval.py")
