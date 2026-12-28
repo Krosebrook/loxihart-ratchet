@@ -95,34 +95,36 @@ def untracked_files(work_dir: Path) -> list[str]:
 
 
 def nontracked_files(work_dir: Path) -> list[str]:
-    """Untracked paths including ignored ones, minus run state and an in-place run's worktrees.
+    """Untracked paths including ignored ones, minus the optimizer's own run-state files.
 
     A heldout command can keep a cache in an ignored folder, so `untracked_files` alone cannot see it.
-    Skips are kept narrow: any other file under `.ratchet/` could be a score cache. Bytecode is not
-    skipped either, since evaluations run with PYTHONDONTWRITEBYTECODE: a new .pyc was written on purpose.
+    Nothing else is skipped: callers compare a snapshot from before a command with one from after, so
+    files that already existed (another run's worktree, bytecode) drop out of the difference on their
+    own. Git lists a nested repository or linked worktree as one `dir/` entry, so its files are listed
+    one by one; otherwise a command could hide a cache inside a worktree that it creates or that exists.
     """
     state = {n for n in GITIGNORE_LINES if not n.endswith("/")}
     paths = []
     for path in git_z(work_dir, "ls-files", "-z", "--others"):
-        if path in state or is_linked_worktree_entry(work_dir, path):
+        if path in state:
+            continue
+        if path.endswith("/"):
+            paths.extend(files_under(work_dir, path))
             continue
         paths.append(path)
     return paths
 
 
-def is_linked_worktree_entry(work_dir: Path, path: str) -> bool:
-    """True for `.ratchet/worktrees/<slug>/`, which git lists whole because it is a linked worktree.
-
-    Only that exact entry is skipped: a loose file under `.ratchet/worktrees/`, or a folder there that
-    is not a linked worktree (its `.git` is a file pointing back at the repository), is still output.
-    """
-    parts = path.rstrip("/").split("/")
-    return (
-        path.endswith("/")
-        and len(parts) == 3
-        and parts[:2] == [".ratchet", "worktrees"]
-        and (work_dir / path / ".git").is_file()
-    )
+def files_under(work_dir: Path, rel_dir: str) -> list[str]:
+    """Every file under `rel_dir` (as `rel_dir/...`, with / separators), plus the folder itself."""
+    found = [rel_dir]
+    base = work_dir / rel_dir
+    for root, dirs, files in os.walk(base, followlinks=False):
+        rel_root = Path(root).relative_to(work_dir).as_posix()
+        dirs.sort()
+        for name in sorted(files):
+            found.append(f"{rel_root}/{name}")
+    return found
 
 
 def run_git_cmd(cwd: Path, *args: str) -> str:

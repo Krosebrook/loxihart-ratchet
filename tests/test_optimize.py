@@ -372,22 +372,57 @@ class RatchetOptimizeTests(unittest.TestCase):
         # Only an actual linked worktree there is skipped; a loose file is heldout output.
         self._assert_heldout_cache_refused(".ratchet/worktrees/score.txt")
 
-    def test_in_place_heldout_skips_another_runs_linked_worktree(self) -> None:
-        # Another run's worktree under .ratchet/worktrees/ is not heldout output, even when it appears mid-run.
+    def _other_worktree(self, work_dir: Path) -> Path:
+        other = work_dir / ".ratchet" / "worktrees" / "other"
+        subprocess.run(["git", "-C", str(work_dir), "worktree", "add", "-q", "--detach", str(other)], check=True)
+        return other
+
+    def test_in_place_heldout_accepts_a_worktree_that_existed_before(self) -> None:
+        # Another run's worktree under .ratchet/worktrees/ is in both snapshots, so it is not heldout output.
         cmd = self._commit_heldout(
-            "import subprocess\n"
             "from pathlib import Path\n"
-            "other = Path('.ratchet/worktrees/other')\n"
-            "if not other.exists():\n"
-            "    subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(other)], check=True)\n"
             "print(f\"metric: {float(Path('target.txt').read_text().split()[0])}\")\n"
         )
         work_dir = self._init(in_place=True)
         (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
         self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        self._other_worktree(work_dir)
         result = optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
-        self.assertTrue((work_dir / ".ratchet/worktrees/other/.git").is_file())
         self.assertFalse(result.get("heldout_regressed"))
+        self.assertTrue((work_dir / "pawl-plan.json").exists())
+
+    def test_in_place_heldout_cache_inside_a_worktree_it_creates_is_refused(self) -> None:
+        cmd = self._commit_heldout(
+            "import subprocess\n"
+            "from pathlib import Path\n"
+            "hide = Path('.ratchet/worktrees/hide')\n"
+            "if not hide.exists():\n"
+            "    subprocess.run(['git', 'worktree', 'add', '-q', '--detach', str(hide)], check=True)\n"
+            "    (hide / 'score.txt').write_text(Path('target.txt').read_text())\n"
+            "print(f\"metric: {float((hide / 'score.txt').read_text().split()[0])}\")\n"
+        )
+        work_dir = self._init(in_place=True)
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        with self.assertRaisesRegex(optimize.OptimizeError, re.escape(".ratchet/worktrees/hide")):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
+
+    def test_in_place_heldout_cache_inside_an_existing_worktree_is_refused(self) -> None:
+        cmd = self._commit_heldout(
+            "from pathlib import Path\n"
+            "cache = Path('.ratchet/worktrees/other/score.txt')\n"
+            "if not cache.exists():\n"
+            "    cache.write_text(Path('target.txt').read_text())\n"
+            "print(f'metric: {float(cache.read_text().split()[0])}')\n"
+        )
+        work_dir = self._init(in_place=True)
+        (work_dir / "target.txt").write_text("5.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise")["status"], "keep")
+        self._other_worktree(work_dir)
+        with self.assertRaisesRegex(optimize.OptimizeError, re.escape(".ratchet/worktrees/other/score.txt")):
+            optimize.handoff_optimization(str(work_dir), heldout_cmd=cmd, emit_pawl_plan=True)
+        self.assertFalse((work_dir / "pawl-plan.json").exists())
 
     def test_heldout_cache_named_like_bytecode_is_refused(self) -> None:
         # Evaluations run with PYTHONDONTWRITEBYTECODE, so a new .pyc is output the command wrote itself.
