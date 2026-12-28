@@ -16,7 +16,7 @@ import json
 import math
 import os
 import posixpath
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import shlex
 import shutil
@@ -637,6 +637,19 @@ def init_optimization(
     check_opt(1 <= seeds <= 20, "seeds must be between 1 and 20")
     check_opt(1 <= timeout_sec <= 600, "timeout_sec must be between 1 and 600")
     check_opt(math.isfinite(noise_floor) and noise_floor >= 0, "noise_floor must be a finite number >= 0")
+
+    # Store one spelling of the evaluator path and use it everywhere. git rev-parse <commit>:<path> does not
+    # resolve "graders/../eval.py", and the scope glob would not see that it names eval.py.
+    # A backslash separates paths only on Windows; on POSIX it is part of the file name.
+    raw_eval = eval_file.replace("\\", "/") if os.name == "nt" else eval_file
+    eval_file = posixpath.normpath(raw_eval)
+    check_opt(
+        not posixpath.isabs(eval_file)
+        and not PureWindowsPath(raw_eval).drive
+        and eval_file != ".."
+        and not eval_file.startswith("../"),
+        f"--eval-file must name a file inside the repository, relative to its root: '{raw_eval}'",
+    )
 
     check_opt(
         not matches_target_glob(eval_file, target_glob),

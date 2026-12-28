@@ -606,6 +606,27 @@ class RatchetOptimizeTests(unittest.TestCase):
         with self.assertRaisesRegex(optimize.OptimizeError, "results.tsv/old"):
             self._init()
 
+    # Codex review on PR 14 (6062bc4).
+
+    def test_evaluator_path_with_a_parent_step_is_stored_canonical(self) -> None:
+        # git rev-parse <commit>:graders/../eval.py finds nothing, so every step would fail the integrity check.
+        self._commit_paths("graders/readme.txt")
+        work_dir = self._init(eval_file="graders/../eval.py")
+        cfg = json.loads((work_dir / ".scalar_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["eval_file"], "eval.py")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        self.assertEqual(optimize.step_optimization(str(work_dir), "raise to two")["status"], "keep")
+
+    def test_scope_check_sees_through_a_parent_step_in_the_evaluator_path(self) -> None:
+        # "graders/../eval.py" does not match the glob "eval.*" as written, but it names eval.py.
+        self._commit_paths("graders/readme.txt")
+        with self.assertRaisesRegex(optimize.OptimizeError, "also matches the evaluator"):
+            self._init(eval_file="graders/../eval.py", target_glob="eval.*")
+
+    def test_init_refuses_an_evaluator_path_outside_the_repository(self) -> None:
+        with self.assertRaisesRegex(optimize.OptimizeError, "inside the repository"):
+            self._init(eval_file="../eval.py")
+
     @unittest.skipIf(os.name == "nt", "a backslash is a separator on Windows and symlinks need extra privileges")
     def test_init_refuses_symlinked_evaluator_whose_name_has_a_backslash(self) -> None:
         (self.repo / "graders").mkdir()
