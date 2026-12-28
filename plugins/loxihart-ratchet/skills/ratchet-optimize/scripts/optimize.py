@@ -116,7 +116,11 @@ def nontracked_files(work_dir: Path) -> list[str]:
 
 
 def files_under(work_dir: Path, rel_dir: str) -> list[str]:
-    """Every file under `rel_dir` (as `rel_dir/...`, with / separators), plus the folder itself."""
+    """Every file under `rel_dir` (as `rel_dir/...`, with / separators), plus the folder itself.
+
+    A symlink to a folder is listed as an entry of its own: os.walk does not follow it, so without the
+    entry a cache written through a new link would not show up at all.
+    """
     found = [rel_dir]
     base = work_dir / rel_dir
 
@@ -127,6 +131,9 @@ def files_under(work_dir: Path, rel_dir: str) -> list[str]:
     for root, dirs, files in os.walk(base, followlinks=False, onerror=fail):
         rel_root = Path(root).relative_to(work_dir).as_posix()
         dirs.sort()
+        for name in dirs:
+            if os.path.islink(os.path.join(root, name)):
+                found.append(f"{rel_root}/{name}")
         for name in sorted(files):
             found.append(f"{rel_root}/{name}")
     return found

@@ -429,6 +429,20 @@ class RatchetOptimizeTests(unittest.TestCase):
         with self.assertRaisesRegex(optimize.OptimizeError, "Could not list files"):
             optimize.files_under(self.repo, "vanished/")
 
+    @unittest.skipIf(os.name == "nt", "creating symlinks on Windows needs extra privileges")
+    def test_files_under_lists_a_symlinked_folder(self) -> None:
+        # os.walk does not descend into a linked folder, so the link itself must show up as new output.
+        outside = Path(self.tmp.name) / "outside-cache"
+        outside.mkdir()
+        (outside / "score.txt").write_text("5.0\n", encoding="utf-8")
+        nested = self.repo / "nested"
+        nested.mkdir()
+        (nested / "plain.txt").write_text("x\n", encoding="utf-8")
+        (nested / "cache").symlink_to(outside, target_is_directory=True)
+        listed = optimize.files_under(self.repo, "nested/")
+        self.assertIn("nested/cache", listed)
+        self.assertIn("nested/plain.txt", listed)
+
     def test_heldout_cache_named_like_bytecode_is_refused(self) -> None:
         # Evaluations run with PYTHONDONTWRITEBYTECODE, so a new .pyc is output the command wrote itself.
         self._assert_heldout_cache_refused("__pycache__/score.cpython-313.pyc")
