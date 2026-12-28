@@ -581,7 +581,13 @@ def enforce_target_scope(
     )
     if linked:
         run_git_cmd(work_dir, "reset", "--hard", restore)
-        raise OptimizeError(f"Anti-cheat revert: target paths replaced by symlinks or submodules: {linked}")
+        message = f"Anti-cheat revert: target paths replaced by symlinks or submodules: {linked}"
+        # The reset drops a gitlink but leaves its nested checkout behind, and every later round would stop
+        # here again. List it to move aside rather than deleting what may be someone's repository.
+        left = [path for path in linked if os.path.lexists(work_dir / path)]
+        if left:
+            message += f"\nThe reset left these behind; move these out of the worktree before the next step: {left}"
+        raise OptimizeError(message)
 
     added, deleted = 0, 0
     # Size is measured against the champion that best_metric belongs to, so earlier manual commits count.

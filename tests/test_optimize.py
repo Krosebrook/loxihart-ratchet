@@ -654,6 +654,15 @@ class RatchetOptimizeTests(unittest.TestCase):
             optimize.step_optimization(str(work_dir), "pin a library revision")
         self.assertEqual(self._head(work_dir), best)
 
+    def test_rejected_submodule_checkout_is_named_to_move_aside(self) -> None:
+        # The reset drops the gitlink but leaves the nested checkout, which would block every later round.
+        work_dir = self._init()
+        self._commit_gitlink(work_dir, "target.lib")
+        (work_dir / "target.txt").write_text("2.0\n", encoding="utf-8")
+        with self.assertRaisesRegex(optimize.OptimizeError, r"move these out of the worktree.*target\.lib"):
+            optimize.step_optimization(str(work_dir), "pin a library revision")
+        self.assertTrue((work_dir / "target.lib" / "lib.txt").is_file(), "the checkout is listed, never deleted")
+
     @unittest.skipIf(os.name == "nt", "Windows worker cleanup needs Job Objects (one of Kyle's design calls)")
     def test_worker_left_by_a_successful_evaluation_is_stopped(self) -> None:
         # The evaluator exits 0 at once; a detached child sleeps, then would write a file after the
