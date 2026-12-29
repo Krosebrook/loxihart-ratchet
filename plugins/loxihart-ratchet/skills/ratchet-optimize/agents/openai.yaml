@@ -1,0 +1,4 @@
+interface:
+  display_name: "Ratchet Optimize"
+  short_description: "Run isolated scalar-metric hill-climbing loops and promote winners to Pawl checkpoints."
+  default_prompt: "Use $ratchet-optimize to iteratively improve this target against a locked metric or scorecard."

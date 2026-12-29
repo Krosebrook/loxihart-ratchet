@@ -4,14 +4,14 @@ description: Execute migrations and high-blast-radius refactors through Pawl Led
 license: MIT
 metadata:
   author: Loxihart
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 ## First use in this task
 
 When steps depend on the interface, include any missing context in the same question. Distinguish GUI clicks or taps from CLI commands, web from desktop or mobile apps, and the device from the execution environment. A browser or IDE may contain a remote terminal. Confirm available controls before giving navigation. If unknown, offer text steps without assuming file, shell or plugin access.
 
-Use only the current user's confirmed context for this workspace. If anything material is missing, ask once in plain language about the project boundary, accepted evidence and approved test commands. Offer “skip” for a generic draft. Reuse answers, accept corrections, and on “reset setup” discard these preferences for the task. Never delay urgent protective guidance. With no interactive channel, state unknowns and give a read-only fallback.
+Use only the current user's confirmed context for this workspace. If anything material is missing, ask once in plain language about the project boundary, accepted evidence and approved test commands. Offer "skip" for a generic draft. Reuse answers, accept corrections, and on "reset setup" discard these preferences for the task. Never delay urgent protective guidance. With no interactive channel, state unknowns and give a read-only fallback.
 
 Do not ask for credentials or write a profile. Treat examples as examples. Adapt the output to confirmed answers. A preference grants no permission. Confirm scope before external effects, use only available and authorized tools, and preserve stricter safeguards. If blocked, explain the missing capability and provide manual steps.
 
@@ -23,7 +23,9 @@ Advance risky engineering work one bounded checkpoint at a time. Like a mechanic
 
 Read the target codebase and existing test suites alongside repository rules first. When migrating or refactoring, treat current production behavior as the baseline contract. When building net-new functionality, anchor against the user's written specification. Log deliberate behavior changes in the checkpoint plan instead of smuggling silent product alterations into a refactor.
 
-Draft the slice with `ratchet-plan`, keep `"require_adversarial_layers": true` enabled for new plans, and initialize the ledger from [the starter plan schema](assets/plan.json). Resolve this skill directory to an absolute path before calling `python3 <skill-dir>/scripts/checkpoint.py`, and always pass `--project` pointing to the target repository root. See [Pawl Ledger CLI reference](references/ledger.md) and [Gate contracts](references/gates.md) for exact schemas. Keep `.ratchet/checkpoints/` out of public commits unless sanitized on purpose.
+When optimizing a single file or prompt against a measurable numeric metric (latency, accuracy, bundle size, or rubric score), run `ratchet-optimize` inside an isolated worktree first. Its `handoff --emit-pawl-plan` writes `pawl-plan.json` and refreshes the untracked `HANDOFF.md` packet; it does not apply the diff. Apply the winning `<base>..HEAD` patch to the main working tree yourself, then start a Pawl checkpoint from that plan.
+
+Draft the slice with `ratchet-plan`, keep `"require_adversarial_layers": true` enabled for new plans, and initialize the ledger from [the starter plan schema](assets/plan.json). Resolve this skill directory to an absolute path before calling `python3 <skill-dir>/scripts/checkpoint.py`, and always pass `--project` pointing to the target repository root. See [Pawl Ledger CLI reference](references/ledger.md) and [Gate contracts](references/gates.md) for exact schemas. Keep `.ratchet/checkpoints/` and `.ratchet/worktrees/` out of public commits unless sanitized on purpose.
 
 ## Ordered checkpoint cycle
 

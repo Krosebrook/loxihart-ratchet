@@ -19,6 +19,7 @@ EXPECTED_SKILLS = {
     "ratchet-ui-review",
     "ratchet-adversarial-review",
     "ratchet-memory",
+    "ratchet-optimize",
 }
 REQUIRED_DOCS = (
     "docs/operator-runbook.md",

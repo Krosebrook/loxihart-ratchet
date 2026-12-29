@@ -543,8 +543,70 @@ class LoxihartOverhaulTests(unittest.TestCase):
         pawl_mcp.serve_stdio(in_buf, out_buf)
         responses = [json.loads(line) for line in out_raw.getvalue().decode("utf-8").splitlines() if line.strip()]
         self.assertEqual(len(responses), 6)
-        self.assertEqual(len(responses[1]["result"]["tools"]), 7)
+        self.assertEqual(
+            sorted(t["name"] for t in responses[1]["result"]["tools"]),
+            sorted([
+                "pawl_init", "pawl_snapshot", "pawl_run_gate", "pawl_record",
+                "pawl_status", "pawl_close", "pawl_attest",
+                "pawl_optimize_init", "pawl_optimize_step", "pawl_optimize_handoff",
+            ]),
+        )
         self.assertFalse(responses[4]["result"]["isError"])
+
+    def test_mcp_server_runs_without_ratchet_optimize_installed(self) -> None:
+        # A host may install the ratchet skill on its own; the Pawl Ledger tools must still load.
+        solo = Path(self.tmp.name) / "solo-skills" / "ratchet"
+        shutil.copytree(SCRIPT_DIR.parent, solo, ignore=shutil.ignore_patterns("__pycache__"))
+        # An unrelated optimize.py on the import path must not be mistaken for ratchet-optimize.
+        (solo / "scripts" / "optimize.py").write_text("raise SystemExit('decoy optimize imported')\n", encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(solo / "scripts" / "pawl_mcp.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        self.assertIn("(7 tools)", proc.stdout)
+
+    def test_mcp_server_ignores_decoy_checkpoint_in_ratchet_optimize(self) -> None:
+        # A checkpoint.py beside optimize.py must not replace ratchet's own checkpoint module.
+        skills = Path(self.tmp.name) / "decoy-skills"
+        shutil.copytree(SCRIPT_DIR.parent, skills / "ratchet", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(
+            SCRIPT_DIR.parent.parent / "ratchet-optimize",
+            skills / "ratchet-optimize",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (skills / "ratchet-optimize" / "scripts" / "checkpoint.py").write_text(
+            "raise SystemExit('decoy checkpoint imported')\n", encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(skills / "ratchet" / "scripts" / "pawl_mcp.py"), "--self-test"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertIn("(10 tools)", proc.stdout)
+
+    def test_mcp_server_keeps_its_checkpoint_when_embedded_behind_a_decoy_path(self) -> None:
+        # Imported into a process whose sys.path already holds a decoy dir ahead of ratchet's own folder.
+        decoy = Path(self.tmp.name) / "decoy-path"
+        decoy.mkdir()
+        (decoy / "checkpoint.py").write_text("raise SystemExit('decoy checkpoint imported')\n", encoding="utf-8")
+        code = (
+            "import sys\n"
+            f"sys.path[:0] = [{str(decoy)!r}, {str(SCRIPT_DIR)!r}]\n"
+            "import pawl_mcp, checkpoint\n"
+            "print(checkpoint.__file__)\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", code], capture_output=True, text=True, encoding="utf-8", errors="replace"
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+        self.assertEqual(Path(proc.stdout.strip()).resolve().parent, SCRIPT_DIR.resolve())
 
     def test_mcp_content_length_framing_batch_and_error_codes(self) -> None:
         ping_bytes = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "ping"}).encode("utf-8")

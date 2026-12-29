@@ -25,7 +25,7 @@ Supported `--agent` flags: `claude`, `codex`, `gemini`, `antigravity`, `copilot`
 
 ### Option C: Connect the Pawl MCP server
 
-Point any MCP client (`claude mcp add`, Gemini CLI `settings.json`, or Codex MCP config) at `python3 -B /abs/path/to/loxihart-ratchet/scripts/pawl_mcp.py`. Your agent gains seven typed tools: `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, and `pawl_attest`.
+Point any MCP client (`claude mcp add`, Gemini CLI `settings.json`, or Codex MCP config) at `python3 -B /abs/path/to/loxihart-ratchet/scripts/pawl_mcp.py`. Your agent gains ten typed tools: `pawl_init`, `pawl_snapshot`, `pawl_run_gate`, `pawl_record`, `pawl_status`, `pawl_close`, `pawl_attest`, `pawl_optimize_init`, `pawl_optimize_step`, and `pawl_optimize_handoff`. If `ratchet-optimize` is not installed beside `ratchet`, the three `pawl_optimize_*` tools are left out and the other seven still work.
 
 ## 2. Add `.ratchet/` to `.gitignore`
 
