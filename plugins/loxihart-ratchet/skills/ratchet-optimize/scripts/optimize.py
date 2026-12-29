@@ -452,32 +452,115 @@ def tracked_changes(work_dir: Path) -> list[str]:
     return [ln for ln in run_git_cmd(work_dir, "status", "--porcelain", "--untracked-files=no").splitlines() if ln.strip()]
 
 
-def verify_eval_integrity(work_dir: Path, cfg: dict[str, Any]) -> None:
-    # The lock file is untracked and writable, so also anchor the evaluator to the
-    # tracked base commit: it must be an ancestor of HEAD and hold the same evaluator.
-    base = str(cfg.get("base_commit", ""))
-    if base:
-        anc = subprocess.run(
-            ["git", "-C", str(work_dir), "merge-base", "--is-ancestor", base, "HEAD"],
-            capture_output=True,
-            check=False,
-            env=clean_git_env(),
-        )
-        check_opt(anc.returncode == 0, f"Anti-cheat abort: base commit {base[:12]} is not an ancestor of HEAD")
-        base_blob = run_git_cmd(work_dir, "rev-parse", f"{base}:{cfg['eval_file']}")
-        live_blob = run_git_cmd(work_dir, "hash-object", "--", str(cfg["eval_file"]))
+ANCHOR_FIELDS = ("target_glob", "eval_file", "base_commit", "eval_sha256")
+
+
+def anchor_file_path(work_dir: Path, slug: str) -> Path:
+    check_opt(bool(SLUG_PATTERN.fullmatch(slug)), f"Invalid slug for anchor path: {slug!r}")
+    raw_common = run_git_cmd(work_dir, "rev-parse", "--git-common-dir")
+    common_path = Path(raw_common)
+    common_dir = (work_dir / common_path).resolve() if not common_path.is_absolute() else common_path.resolve()
+    anchor_path = common_dir / "ratchet-optimize" / slug / "anchors.json"
+    check_opt(
+        anchor_path.resolve().is_relative_to(common_dir),
+        f"Anti-cheat abort: anchor path escaped repository git common dir: {anchor_path}",
+    )
+    return anchor_path
+
+
+def write_anchors(work_dir: Path, cfg: dict[str, Any]) -> Path:
+    slug = str(cfg["slug"])
+    eval_file = str(cfg["eval_file"])
+    target_glob = str(cfg["target_glob"])
+    check_opt(
+        not matches_target_glob(eval_file, target_glob),
+        f"Target glob '{target_glob}' also matches the evaluator '{eval_file}'; the grader must stay outside the mutable scope",
+    )
+    anchor_path = anchor_file_path(work_dir, slug)
+    anchor_path.parent.mkdir(parents=True, exist_ok=True)
+    refuse_linked_write(anchor_path)
+    payload = {
+        "schema": 1,
+        "slug": slug,
+        "target_glob": target_glob,
+        "eval_file": eval_file,
+        "base_commit": str(cfg["base_commit"]),
+        "eval_sha256": str(cfg["eval_sha256"]),
+    }
+    anchor_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if os.name != "nt":
+        try:
+            current = stat.S_IMODE(anchor_path.stat().st_mode)
+            os.chmod(anchor_path, current & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        except OSError:
+            pass
+    return anchor_path
+
+
+def verify_anchors(work_dir: Path, cfg: dict[str, Any]) -> dict[str, str]:
+    slug = str(cfg.get("slug", ""))
+    anchor_path = anchor_file_path(work_dir, slug)
+    check_opt(
+        anchor_path.is_file() and not anchor_path.is_symlink(),
+        f"Anti-cheat abort: missing or symlinked init anchor file: {anchor_path}",
+    )
+    try:
+        raw = json.loads(anchor_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise OptimizeError(f"Anti-cheat abort: unreadable init anchor file: {anchor_path}") from exc
+    check_opt(isinstance(raw, dict), f"Anti-cheat abort: invalid init anchor payload: {anchor_path}")
+    check_opt(raw.get("slug") == slug, f"Anti-cheat abort: init anchor slug mismatch for {slug!r}")
+    anchor: dict[str, str] = {}
+    for field in ANCHOR_FIELDS:
+        val = raw.get(field)
+        check_opt(isinstance(val, str) and bool(val), f"Anti-cheat abort: init anchor missing {field}")
+        actual = str(cfg.get(field, ""))
         check_opt(
-            base_blob == live_blob,
-            f"Anti-cheat abort: {cfg['eval_file']} differs from the base commit {base[:12]}",
+            actual == val,
+            f"Anti-cheat abort: {field} in .scalar_config.json does not match init anchor",
         )
+        anchor[field] = val
+    check_opt(
+        not matches_target_glob(anchor["eval_file"], anchor["target_glob"]),
+        f"Anti-cheat abort: target_glob '{anchor['target_glob']}' matches evaluator '{anchor['eval_file']}'",
+    )
+    return anchor
+
+
+def verify_eval_integrity(work_dir: Path, cfg: dict[str, Any]) -> dict[str, str]:
+    # .scalar_config.json and .eval.sha256 live in the candidate-writable worktree,
+    # so verify them against the immutable init anchor stored in the git common dir.
+    anchor = verify_anchors(work_dir, cfg)
+    base = anchor["base_commit"]
+    eval_file = anchor["eval_file"]
+    anchored_sha = anchor["eval_sha256"]
+
+    anc = subprocess.run(
+        ["git", "-C", str(work_dir), "merge-base", "--is-ancestor", base, "HEAD"],
+        capture_output=True,
+        check=False,
+        env=clean_git_env(),
+    )
+    check_opt(anc.returncode == 0, f"Anti-cheat abort: base commit {base[:12]} is not an ancestor of HEAD")
+    base_blob = run_git_cmd(work_dir, "rev-parse", f"{base}:{eval_file}")
+    live_blob = run_git_cmd(work_dir, "hash-object", "--", eval_file)
+    check_opt(
+        base_blob == live_blob,
+        f"Anti-cheat abort: {eval_file} differs from the base commit {base[:12]}",
+    )
     lock_file = work_dir / ".eval.sha256"
     check_opt(lock_file.is_file(), "Missing .eval.sha256 grader lock file")
     expected = lock_file.read_text(encoding="utf-8").strip().split()[0]
-    actual = sha256_file(work_dir / cfg["eval_file"])
     check_opt(
-        actual == expected,
-        f"Anti-cheat abort: {cfg['eval_file']} SHA-256 mismatch ({actual[:12]} != {expected[:12]})",
+        expected == anchored_sha,
+        f"Anti-cheat abort: .eval.sha256 does not match init anchor ({expected[:12]} != {anchored_sha[:12]})",
     )
+    actual = sha256_file(work_dir / eval_file)
+    check_opt(
+        actual == anchored_sha,
+        f"Anti-cheat abort: {eval_file} SHA-256 mismatch ({actual[:12]} != {anchored_sha[:12]})",
+    )
+    return anchor
 
 
 def matches_target_glob(rel_path: str, target_glob: str) -> bool:
@@ -893,6 +976,7 @@ def init_optimization(
     }
     refuse_linked_write(work_dir / ".scalar_config.json")
     (work_dir / ".scalar_config.json").write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    write_anchors(work_dir, cfg)
     append_tsv_row(work_dir / "results.tsv", base_commit, float(baseline.metric), baseline.duration_ms, "keep", "baseline")
     return {
         "slug": slug,
