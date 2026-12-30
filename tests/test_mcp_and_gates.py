@@ -85,6 +85,47 @@ class LoxihartOverhaulTests(unittest.TestCase):
         with self.assertRaises(checkpoint.PawlError):
             checkpoint.split_command_args('python -c "unterminated', is_windows=True)
 
+    def test_node_contract_rejects_unplanned_evidence(self) -> None:
+        paths = checkpoint.resolve_paths(str(self.repo), "node-contract")
+        plan = self._strict_plan()
+        plan["node_tests"] = {"file": "case.mjs", "names": ["one", "one"]}
+        with self.assertRaises(checkpoint.PawlError):
+            checkpoint.validate_plan_schema(plan)
+        plan["node_tests"]["names"] = ["one"]
+        checkpoint.init_checkpoint(paths, plan)
+        checkpoint.snapshot_checkpoint(paths)
+        for command in ("node --test other.mjs", "echo ok"):
+            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests"):
+                checkpoint.run_executable_gate(paths, "behavior", "runner", "impl", command)
+        with self.assertRaisesRegex(checkpoint.PawlError, "node_tests"):
+            checkpoint.record_gate_report(paths, {"gate": "behavior", "verdict": "pass"})
+
+    @unittest.skipUnless(shutil.which("node"), "Node required for node:test")
+    def test_node_behavior_evidence(self) -> None:
+        major = int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"]))
+        if major < 24:
+            self.skipTest("Node 24+ required")
+        for label, body, verdict in [
+            ("empty", "", "fail"),
+            ("skip", "test.skip('one',()=>{});", "fail"),
+            ("wrong", "test('other',()=>{});", "fail"),
+            ("mixed", "test('one',()=>{});test.skip('two',()=>{});", "fail"),
+            ("failed", "test('one',t=>t.assert.ok(false));", "fail"),
+            ("pass", "test('one',t=>{t.plan(1);t.assert.ok(true)});", "pass"),
+        ]:
+            with self.subTest(label=label):
+                (self.repo / "case.mjs").write_text("import test from 'node:test';" + body, encoding="utf-8")
+                paths = checkpoint.resolve_paths(str(self.repo), "node-" + label)
+                plan = self._strict_plan()
+                names = ["one", "two"] if label == "mixed" else ["one"]
+                plan["node_tests"] = {"file": "case.mjs", "names": names}
+                checkpoint.init_checkpoint(paths, plan)
+                checkpoint.snapshot_checkpoint(paths)
+                res = checkpoint.run_executable_gate(paths, "behavior", "runner", "impl", "node --test case.mjs")
+                self.assertEqual(res["verdict"], verdict)
+                log = (paths.cp_dir / res["artifacts"][0]).read_text(encoding="utf-8")
+                self.assertIn('"coverage":"' + ("MATCH" if verdict == "pass" else "BLOCK") + '"', log)
+
     def test_executable_run_gate_passes(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "exec-pass")
         checkpoint.init_checkpoint(paths, self._strict_plan())

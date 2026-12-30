@@ -1,0 +1,36 @@
+// Local coverage check for one trusted, flat node:test file. Does not sign or approve releases.
+import {run} from 'node:test';
+import {resolve} from 'node:path';
+import {statSync} from 'node:fs';
+const [file,manifest]=process.argv.slice(2);
+const required=JSON.parse(manifest);
+if(!file || !Array.isArray(required) || !required.length || required.some(x=>typeof x!=='string' || !x.trim()) ||
+   new Set(required).size!==required.length || !statSync(file).isFile()){
+  console.error('Expected a trusted test file and unique required test names');
+  process.exit(2);
+}
+const rows=[], reasons=new Set();
+let done, summaries=0;
+for await(const {type,data} of run({files:[resolve(file)],execArgv:[],timeout:15000})){
+  if(type==='test:summary' && !data.file){done=data; summaries++;}
+  if(type!=='test:pass' && type!=='test:fail') continue;
+  if(!data.entryFile || resolve(data.entryFile)!==resolve(file) ||
+    data.nesting!==0 || data.details?.type!=='test') reasons.add('UNSUPPORTED_EVENT');
+  const state=data.skip!==undefined && data.skip!==false?'SKIP':data.todo!==undefined && data.todo!==false?'TODO':type==='test:fail'?'FAIL':'PASS';
+  rows.push({name:data.name,state});
+  if(state!=='PASS')reasons.add(state);
+}
+if(summaries!==1 || !done?.success || done.counts?.passed!==required.length ||
+   done.counts?.tests!==required.length || done.counts?.failed!==0 ||
+   done.counts?.skipped!==0 || done.counts?.todo!==0 || done.counts?.cancelled!==0)
+  reasons.add('SUMMARY_NOT_CLEAN');
+for(const id of required){
+  const found=rows.filter(x=>x.name===id);
+  if(!found.length)reasons.add('MISSING');
+  if(found.length>1)reasons.add('DUPLICATE');
+}
+if(rows.some(x=>!required.includes(x.name)))reasons.add('UNEXPECTED');
+if(!rows.length)reasons.add('NO_RESULTS');
+console.log(JSON.stringify({file,required,rows,counts:done?.counts,
+  reasons:[...reasons],coverage:reasons.size?'BLOCK':'MATCH',releaseAuthorized:false}));
+process.exitCode=reasons.size?1:0;
