@@ -1,5 +1,12 @@
 # Loxihart Ratchet
 
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+  <img alt="Loxihart Ratchet 5-stage checkpoint flow backed by the SHA-256 hash-chained Pawl Ledger and stdio MCP server" src="assets/architecture-dark.svg" width="100%">
+</picture>
+
 > **Developers only:** This repository is a Git and Python verification runner for AI coding agents. If you do not write code and are looking for everyday Claude or Claude Duet starter skills, skip this repo and start at the [Claude Duet 7-Day Starter Runbook](https://krosebrook.github.io/duet.html).
 
 ## Choose your interface

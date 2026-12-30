@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 370" width="1200" height="370" role="img" aria-labelledby="ratchet-title-light ratchet-desc-light">
+  <title id="ratchet-title-light">Loxihart Ratchet Architecture</title>
+  <desc id="ratchet-desc-light">Five-stage checkpoint loop backed by a SHA-256 hash-chained Pawl Ledger and zero-dependency Python stdlib stdio MCP server.</desc>
+  <defs>
+    <pattern id="grid-ratchet-light" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E6E0D6" stroke-width="1"/>
+    </pattern>
+    <marker id="arrow-ratchet-light" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#026BD2"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="1199" height="369" rx="8" fill="#F4F0EA" stroke="#D5CEC3" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="368" rx="7.5" fill="url(#grid-ratchet-light)" opacity="0.55"/>
+
+  <!-- Header bar -->
+  <rect x="28" y="24" width="4" height="26" rx="2" fill="#026BD2"/>
+  <rect x="28" y="24" width="4" height="8" rx="2" fill="#B45309"/>
+  <text x="44" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0B0D0E">Loxihart Ratchet Execution &amp; Ledger Flow</text>
+  <text x="1172" y="42" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12" fill="#57606A">Pawl Ledger schema: 2 / Python 3.10+ Stdlib / MIT</text>
+
+  <!-- Stage 1 -->
+  <rect x="28" y="74" width="206" height="122" rx="6" fill="#FFFFFF" stroke="#D5CEC3" stroke-width="1"/>
+  <text x="44" y="98" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#B45309">STAGE 1 / PLAN</text>
+  <text x="44" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0B0D0E">ratchet-plan</text>
+  <text x="44" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Bounded slice size</text>
+  <text x="44" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Explicit file scope</text>
+  <text x="44" y="180" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#2C333A">pawl_init</text>
+
+  <line x1="234" y1="135" x2="256" y2="135" stroke="#026BD2" stroke-width="1.75" marker-end="url(#arrow-ratchet-light)"/>
+
+  <!-- Stage 2 -->
+  <rect x="262" y="74" width="206" height="122" rx="6" fill="#FFFFFF" stroke="#D5CEC3" stroke-width="1"/>
+  <text x="278" y="98" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#B45309">STAGE 2 / LOCK</text>
+  <text x="278" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0B0D0E">snapshot</text>
+  <text x="278" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">64-char revision digest</text>
+  <text x="278" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Files, modes &amp; symlinks</text>
+  <text x="278" y="180" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#2C333A">pawl_snapshot</text>
+
+  <line x1="468" y1="135" x2="490" y2="135" stroke="#026BD2" stroke-width="1.75" marker-end="url(#arrow-ratchet-light)"/>
+
+  <!-- Stage 3 -->
+  <rect x="496" y="74" width="206" height="122" rx="6" fill="#FFFFFF" stroke="#026BD2" stroke-width="1.25"/>
+  <text x="512" y="98" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#026BD2">STAGE 3 / VERIFY</text>
+  <text x="512" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0B0D0E">run-gate</text>
+  <text x="512" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Isolated test execution</text>
+  <text x="512" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Zero tree mutation check</text>
+  <text x="512" y="180" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#2C333A">pawl_run_gate</text>
+
+  <line x1="702" y1="135" x2="724" y2="135" stroke="#026BD2" stroke-width="1.75" marker-end="url(#arrow-ratchet-light)"/>
+
+  <!-- Stage 4 -->
+  <rect x="730" y="74" width="206" height="122" rx="6" fill="#FFFFFF" stroke="#D5CEC3" stroke-width="1"/>
+  <text x="746" y="98" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#B45309">STAGE 4 / REVIEW</text>
+  <text x="746" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0B0D0E">review-a + review-b</text>
+  <text x="746" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Isolated session IDs</text>
+  <text x="746" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">3-layer adversarial checks</text>
+  <text x="746" y="180" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#2C333A">pawl_record</text>
+
+  <line x1="936" y1="135" x2="958" y2="135" stroke="#026BD2" stroke-width="1.75" marker-end="url(#arrow-ratchet-light)"/>
+
+  <!-- Stage 5 -->
+  <rect x="964" y="74" width="208" height="122" rx="6" fill="#FFFFFF" stroke="#026BD2" stroke-width="1.25"/>
+  <text x="980" y="98" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#026BD2">STAGE 5 / SEAT</text>
+  <text x="980" y="122" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#0B0D0E">approve &amp; attest</text>
+  <text x="980" y="144" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Human engineer sign-off</text>
+  <text x="980" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606A">Commit-bound receipt</text>
+  <text x="980" y="180" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#2C333A">pawl_close / pawl_attest</text>
+
+  <!-- Vertical ledger taps -->
+  <line x1="131" y1="196" x2="131" y2="224" stroke="#BEB6AA" stroke-width="1.25" stroke-dasharray="3 3"/>
+  <line x1="365" y1="196" x2="365" y2="224" stroke="#BEB6AA" stroke-width="1.25" stroke-dasharray="3 3"/>
+  <line x1="599" y1="196" x2="599" y2="224" stroke="#BEB6AA" stroke-width="1.25" stroke-dasharray="3 3"/>
+  <line x1="833" y1="196" x2="833" y2="224" stroke="#BEB6AA" stroke-width="1.25" stroke-dasharray="3 3"/>
+  <line x1="1068" y1="196" x2="1068" y2="224" stroke="#BEB6AA" stroke-width="1.25" stroke-dasharray="3 3"/>
+
+  <!-- Bottom Band Left: Hash-Chained Ledger -->
+  <rect x="28" y="226" width="560" height="116" rx="6" fill="#FFFFFF" stroke="#D5CEC3" stroke-width="1"/>
+  <text x="46" y="252" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#B45309">APPEND-ONLY PAWL LEDGER (.ratchet/)</text>
+  <text x="46" y="278" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" fill="#0B0D0E">checkpoints/&lt;id&gt;/ledger.jsonl : prev_sha256 -&gt; event_sha256</text>
+  <text x="46" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#57606A">Full state.json replay catches any out-of-band edit to evidence or gate reports.</text>
+  <text x="46" y="324" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#2C333A">receipts/&lt;slug&gt;.json + optional HMAC-SHA256 CI verify-receipt</text>
+
+  <!-- Bottom Band Right: Stdio MCP + Optimization -->
+  <rect x="612" y="226" width="560" height="116" rx="6" fill="#FFFFFF" stroke="#D5CEC3" stroke-width="1"/>
+  <text x="630" y="252" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#026BD2">STDIO MCP SERVER (scripts/pawl_mcp.py)</text>
+  <text x="630" y="278" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" fill="#0B0D0E">JSON-RPC 2.0 stdio / Zero third-party Python dependencies</text>
+  <text x="630" y="302" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#57606A">Supports Claude Code, Codex, Gemini CLI, Copilot, OpenCode, and CI runners.</text>
+  <text x="630" y="324" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" fill="#2C333A">Includes ratchet-optimize: pawl_optimize_init / step / handoff</text>
+</svg>
