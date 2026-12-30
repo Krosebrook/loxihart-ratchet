@@ -1,5 +1,9 @@
 # Loxihart Ratchet
 
+[![Validate](https://github.com/Krosebrook/loxihart-ratchet/actions/workflows/validate.yml/badge.svg)](https://github.com/Krosebrook/loxihart-ratchet/actions/workflows/validate.yml)
+![License: MIT](https://img.shields.io/badge/license-MIT-026BD2)
+![Format: Agent Skills + MCP](https://img.shields.io/badge/format-Agent%20Skills%20%2B%20MCP-0A0A0C)
+![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-026BD2)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -7,33 +11,26 @@
   <img alt="Loxihart Ratchet 5-stage checkpoint flow backed by the SHA-256 hash-chained Pawl Ledger and stdio MCP server" src="assets/architecture-dark.svg" width="100%">
 </picture>
 
-> **Developers only:** This repository is a Git and Python verification runner for AI coding agents. If you do not write code and are looking for everyday Claude or Claude Duet starter skills, skip this repo and start at the [Claude Duet 7-Day Starter Runbook](https://krosebrook.github.io/duet.html).
+A safety brake and step-by-step checklist for AI coding tools. When you ask an AI assistant to change a lot of code at once, it is easy for broken edits to slip past. Ratchet forces the work into small, checkable steps so nothing moves forward until tests actually pass and a human approves it.
 
-## Choose your interface
+## Who this is for
+
+This repository is built for software developers working in Git and Python. If you do not write code and are looking for everyday Claude starter guides, skip this repo and start with the [7-Day Claude Duet Quick-Start](https://krosebrook.github.io/duet.html).
+
+## Is this safe and up to date?
+
+- Human sign-off stays required: the tool records test proof and independent reviews, then waits for an engineer to approve before closing a checkpoint.
+- Zero external dependencies or API tokens: runs on standard Python 3.10+ and Git. Nothing is sent to a third-party server.
+- Verified in December 2026 (`v1.1.0`): tested across Ubuntu and Windows (Python 3.10 and 3.13) with secret scanning on every push.
+
+## Under the hood (for developers)
+
+[End-User Guide](docs/end-user-guide.md) | [Operator Runbook](docs/operator-runbook.md) | [Common Questions](docs/faq.md) | [Method](docs/method.md) | [Install](docs/installation.md) | [Compatibility](docs/compatibility.md) | [Lineage](docs/sources.md)
 
 | Interface | Where you work | First step |
 | --- | --- | --- |
 | [GUI guide](access/GUI.md) | Web browser, desktop app, mobile app or IDE panel | Draft a checkpoint or review existing evidence. |
 | [CLI guide](access/CLI.md) | Local terminal, IDE terminal or remote shell | Run checks where the Git working tree is available. |
-
-The ledger requires Git and Python 3.10+ in the execution environment. A planning conversation cannot provide a passing test receipt. The stdio MCP server is a separate integration.
-
-## First use
-
-Preferences do not change required evidence, review independence or sign-off. A text-only import cannot execute ledger checks. Keep the runtime and its dependencies for actual verification.
-
-Try “Set this up for my workflow” with a specific task. Answer only what matters, say “skip” for a generic draft, or “reset setup” to start over. Answers stay in the task instructions. Host chat retention still applies. No automatic account sync or profile storage.
-
-**Pawl Ledger checkpoint governance, executable gates, and stdio MCP tooling for AI coding agents.**
-
-Loxihart Ratchet locks high-risk refactors and multi-file migrations into small, verifiable slices. Progress advances to the next slice only when the active checkpoint seats against a SHA-256 hash-chained Pawl Ledger: executable runtime evidence, visual parity when screens change, two isolated 3-layer adversarial reviews, and explicit engineer sign-off.
-
-[End-User Guide](docs/end-user-guide.md) | [Operator Runbook](docs/operator-runbook.md) | [Common Questions](docs/faq.md) | [Method](docs/method.md) | [Install](docs/installation.md) | [Compatibility](docs/compatibility.md) | [Lineage](docs/sources.md)
-
-[![Validate](https://github.com/Krosebrook/loxihart-ratchet/actions/workflows/validate.yml/badge.svg)](https://github.com/Krosebrook/loxihart-ratchet/actions/workflows/validate.yml)
-![License: MIT](https://img.shields.io/badge/license-MIT-026BD2)
-![Format: Agent Skills + MCP](https://img.shields.io/badge/format-Agent%20Skills%20%2B%20MCP-0A0A0C)
-![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-026BD2)
 
 ## What v1.1.0 ships
 
