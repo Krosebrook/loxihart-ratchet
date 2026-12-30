@@ -108,6 +108,9 @@ class LoxihartOverhaulTests(unittest.TestCase):
         for label, body, verdict in [
             ("empty", "", "fail"),
             ("skip", "test.skip('one',()=>{});", "fail"),
+            ("noop", "test('one',()=>{});", "fail"),
+            ("caught", "test('one',t=>{try{t.assert.ok(false)}catch{}});", "fail"),
+            ("async", "test('one',async t=>{await t.assert.rejects(Promise.reject(Error()))});", "pass"),
             ("wrong", "test('other',()=>{});", "fail"),
             ("mixed", "test('one',()=>{});test.skip('two',()=>{});", "fail"),
             ("failed", "test('one',t=>t.assert.ok(false));", "fail"),

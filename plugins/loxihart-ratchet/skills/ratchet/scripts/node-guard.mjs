@@ -10,8 +10,17 @@ if(!file || !Array.isArray(required) || !required.length || required.some(x=>typ
   process.exit(2);
 }
 const rows=[], reasons=new Set();
+const hook = new URL('./assertion-hook.mjs', import.meta.url);
+const tag = crypto.randomUUID();
+hook.searchParams.set('tag', tag);
+const receipts = new Map();
 let done, summaries=0;
-for await(const {type,data} of run({files:[resolve(file)],execArgv:[],timeout:15000})){
+for await(const {type,data} of run({files:[resolve(file)],execArgv:['--import',hook.href],timeout:15000})){
+  if(type==='test:diagnostic' && data.message?.startsWith(tag)){
+    const {name,calls}=JSON.parse(data.message.slice(tag.length));
+    if(receipts.has(name)) reasons.add('DUPLICATE_RECEIPT');
+    receipts.set(name,calls);
+  }
   if(type==='test:summary' && !data.file){done=data; summaries++;}
   if(type!=='test:pass' && type!=='test:fail') continue;
   if(!data.entryFile || resolve(data.entryFile)!==resolve(file) ||
@@ -24,6 +33,12 @@ if(summaries!==1 || !done?.success || done.counts?.passed!==required.length ||
    done.counts?.tests!==required.length || done.counts?.failed!==0 ||
    done.counts?.skipped!==0 || done.counts?.todo!==0 || done.counts?.cancelled!==0)
   reasons.add('SUMMARY_NOT_CLEAN');
+for(const row of rows){
+  row.assertions=receipts.get(row.name) ?? [];
+  if(row.state!=='PASS') continue;
+  if(!row.assertions.length) reasons.add('NO_ASSERTIONS');
+  if(row.assertions.some(call=>call.state!=='PASS')) reasons.add('ASSERTION_NOT_PASSED');
+}
 for(const id of required){
   const found=rows.filter(x=>x.name===id);
   if(!found.length)reasons.add('MISSING');
