@@ -7,7 +7,8 @@
     {
       "name": "loxihart-ratchet",
       "source": "./plugins/loxihart-ratchet",
-      "description": "Pawl Ledger checkpoint governance for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills."
+      "description": "Pawl Ledger checkpoint governance for AI coding agents: hash-chained evidence logs, independent adversarial gates, and multi-host skills.",
+      "version": "1.1.0"
     }
   ],
   "renames": {

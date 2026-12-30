@@ -1,5 +1,5 @@
 {
-  "name": "Loxihart Ratchet (Pawl Ledger v1.0.0)",
+  "name": "Loxihart Ratchet (Pawl Ledger v1.1.0)",
   "image": "mcr.microsoft.com/devcontainers/python:3.12",
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1": {}

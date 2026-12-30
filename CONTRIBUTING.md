@@ -15,5 +15,5 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 - Workspace or `plan.json` edits invalidate existing gate passes until a new `snapshot` and fresh gate artifacts are recorded.
 - Out-of-band modifications to `ledger.jsonl`, decision-bearing `state.json` fields, or active gate `reports/*.json` and `evidence/*` files fail hash and replay verification.
 - `review-a` and `review-b` reject self-review by `implementer_session` and reject duplicate reviewer session IDs.
-- All GitHub Actions in `.github/workflows-ready/` remain pinned to full 40-character commit SHAs.
+- All GitHub Actions in `.github/workflows/` remain pinned to full 40-character commit SHAs.
 - Zero `.ratchet/checkpoints/` runtime artifacts, secrets, or `.env` files are staged in commits; intentionally tracked `.ratchet/receipts/*.json` files may be committed when downstream CI verifies receipts.

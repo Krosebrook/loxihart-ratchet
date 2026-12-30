@@ -1,9 +1,9 @@
 # Loxihart Ratchet
 
 [![Validate](https://github.com/Krosebrook/loxihart-ratchet/actions/workflows/validate.yml/badge.svg)](https://github.com/Krosebrook/loxihart-ratchet/actions/workflows/validate.yml)
-![License: MIT](https://img.shields.io/badge/license-MIT-026BD2)
+[![License: MIT](https://img.shields.io/badge/license-MIT-026BD2)](LICENSE)
 ![Format: Agent Skills + MCP](https://img.shields.io/badge/format-Agent%20Skills%20%2B%20MCP-0A0A0C)
-![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-026BD2)
+[![Version: 1.1.0](https://img.shields.io/badge/version-1.1.0-026BD2)](CHANGELOG.md)
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
@@ -25,7 +25,7 @@ This repository is built for software developers working in Git and Python. If y
 
 ## Under the hood (for developers)
 
-[End-User Guide](docs/end-user-guide.md) | [Operator Runbook](docs/operator-runbook.md) | [Common Questions](docs/faq.md) | [Method](docs/method.md) | [Install](docs/installation.md) | [Compatibility](docs/compatibility.md) | [Lineage](docs/sources.md)
+[End-User Guide](docs/end-user-guide.md) | [Operator Runbook](docs/operator-runbook.md) | [Common Questions](docs/faq.md) | [Method](docs/method.md) | [Install](docs/installation.md) | [Compatibility](docs/compatibility.md) | [Lineage](docs/sources.md) | [Contributing](CONTRIBUTING.md) | [Changelog](CHANGELOG.md)
 
 | Interface | Where you work | First step |
 | --- | --- | --- |
