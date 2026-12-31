@@ -110,7 +110,10 @@ class LoxihartOverhaulTests(unittest.TestCase):
             "node --import hook.mjs --test case.mjs",
             "node --snapshot-blob snap.blob --test case.mjs",
             "node --unhandled-rejections strict --test case.mjs",
+            "node --experimental-policy policy.json --test case.mjs",
+            "node --policy-integrity sha256-abc --test case.mjs",
             "node --experimental-specifier-resolution --test case.mjs",
+            "node -p --test case.mjs",
             "node --test-name-pattern foo --test case.mjs",
             "node --test-reporter tap --test case.mjs",
             "/usr/bin/node --test case.mjs",
@@ -140,7 +143,10 @@ class LoxihartOverhaulTests(unittest.TestCase):
             "node --test=true case.mjs",
             "node --snapshot-blob snap.blob --test case.mjs",
             "node --unhandled-rejections strict --test case.mjs",
+            "node --experimental-policy policy.json --test case.mjs",
+            "node --policy-integrity sha256-abc --test case.mjs",
             "node --experimental-specifier-resolution --test case.mjs",
+            "node -p --test case.mjs",
             "node --no-warnings 2>/dev/null --test case.mjs",
             "node --no-warnings 2> /dev/null --test case.mjs",
             "node --no-warnings >/dev/null 2>&1 --test case.mjs",
@@ -188,6 +194,20 @@ class LoxihartOverhaulTests(unittest.TestCase):
             if shutil.which("node"):
                 res = checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", allowed_cmd)
                 self.assertEqual(res["verdict"], "pass", msg=allowed_cmd)
+        for separate_val_test_tok in (
+            "node --title --test runner.mjs",
+            "node --test-name-pattern --test runner.mjs",
+        ):
+            self.assertFalse(
+                checkpoint._has_unguarded_node_test(
+                    checkpoint.split_command_args(separate_val_test_tok), separate_val_test_tok, False
+                ),
+                msg=separate_val_test_tok,
+            )
+            self.assertFalse(
+                checkpoint._has_unguarded_node_test(separate_val_test_tok, separate_val_test_tok, True),
+                msg=separate_val_test_tok,
+            )
         allowed_posix_shell = (
             'TITLE=behavior; node --title="$TITLE" runner.mjs',
             'TITLE="my --test title"; node --title="$TITLE" runner.mjs',
