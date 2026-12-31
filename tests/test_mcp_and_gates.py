@@ -103,6 +103,7 @@ class LoxihartOverhaulTests(unittest.TestCase):
         checkpoint.snapshot_checkpoint(unguarded_paths)
         for bypass_cmd in (
             "node --test case.mjs",
+            "node --test=true case.mjs",
             "node --no-warnings --test case.mjs",
             "node '--test' case.mjs",
             'node --no-warnings "--test" case.mjs',
@@ -115,15 +116,30 @@ class LoxihartOverhaulTests(unittest.TestCase):
             "env -u node node --test case.mjs",
             "env --unset=node node --test case.mjs",
             "env -iu node node --test case.mjs",
+            "env --block-signal node --test case.mjs",
+            "env --default-signal node --test case.mjs",
+            "env --ignore-signal node --test case.mjs",
+            "env -S node --test case.mjs",
+            "env --split-string=node --test case.mjs",
+            "env -iS node --test case.mjs",
+            "env -Snode --test case.mjs",
+            "/usr/bin/time -f node node --test case.mjs",
             "timeout 60 node --test case.mjs",
             "timeout -k 5 60 env -u node node --test case.mjs",
             "sh -c 'node --test case.mjs'",
+            "bash -c 'exec -a node node --test case.mjs'",
             'bash -lc "node --test case.mjs"',
         ):
             with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=bypass_cmd):
                 checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", bypass_cmd)
         for shell_bypass in (
             "node --test case.mjs",
+            "node --test=true case.mjs",
+            "node --no-warnings 2>/dev/null --test case.mjs",
+            "node --no-warnings 2> /dev/null --test case.mjs",
+            "node --no-warnings >/dev/null 2>&1 --test case.mjs",
+            "node --no-warnings &>/dev/null --test case.mjs",
+            "node runner.mjs 2>$(node --test case.mjs)",
             "node${IFS}--test case.mjs",
             "node$IFS--test case.mjs",
             "n'o'de --'t'est case.mjs",
@@ -134,9 +150,15 @@ class LoxihartOverhaulTests(unittest.TestCase):
             'VAL="x --test"; node --title $VAL case.mjs',
             "n=node; $n --test case.mjs",
             "env -u node node --test case.mjs",
+            "env --block-signal node --test case.mjs",
+            "env -S node --test case.mjs",
+            "env --split-string=node --test case.mjs",
+            "env -iS node --test case.mjs",
+            "/usr/bin/time -f node node --test case.mjs",
             "node --test-name-pattern foo --test case.mjs",
             "sh -c 'node --test case.mjs'",
             "sh -c -- 'node --test case.mjs'",
+            "bash -c 'exec -a node node --test case.mjs'",
             'CMD="node --test case.mjs"; sh -c "$CMD"',
         ):
             with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=shell_bypass):
@@ -167,6 +189,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             'TITLE=behavior; node --title "$TITLE" runner.mjs',
             'MSG=ok; node -e "console.log(\'$MSG\')"',
             "env -u node node runner.mjs --test",
+            'env -S "node runner.mjs" --test',
+            "node runner.mjs 2>/dev/null --test",
             "sh -c 'TITLE=behavior; node --title=\"$TITLE\" runner.mjs'",
         )
         for shell_cmd in allowed_posix_shell:
