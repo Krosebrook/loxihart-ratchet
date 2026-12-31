@@ -108,6 +108,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             "node '--test' case.mjs",
             'node --no-warnings "--test" case.mjs',
             "node --import hook.mjs --test case.mjs",
+            "node --snapshot-blob snap.blob --test case.mjs",
+            "node --unhandled-rejections strict --test case.mjs",
             "node --test-name-pattern foo --test case.mjs",
             "node --test-reporter tap --test case.mjs",
             "/usr/bin/node --test case.mjs",
@@ -135,6 +137,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
         for shell_bypass in (
             "node --test case.mjs",
             "node --test=true case.mjs",
+            "node --snapshot-blob snap.blob --test case.mjs",
+            "node --unhandled-rejections strict --test case.mjs",
             "node --no-warnings 2>/dev/null --test case.mjs",
             "node --no-warnings 2> /dev/null --test case.mjs",
             "node --no-warnings >/dev/null 2>&1 --test case.mjs",
