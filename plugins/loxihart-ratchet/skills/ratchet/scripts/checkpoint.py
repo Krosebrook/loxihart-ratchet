@@ -97,8 +97,6 @@ NODE_SEPARATE_VALUE_OPTIONS: frozenset[str] = frozenset({
     "--experimental-sea-config",
     "--experimental-policy",
     "--policy-integrity",
-    "--trace-event-file-pattern",
-    "--experimental-config-file",
     "--trace-event-categories",
     "--trace-event-file-pattern",
     "--experimental-config-file",
@@ -338,6 +336,9 @@ def _segment_node_options_have_test(seg: list[_ShellWord], start_idx: int) -> tu
                 return False, False
             if seg[idx + 1].can_split:
                 return False, True
+            if tok in ("-p", "--print") and not seg[idx + 1].has_exp and seg[idx + 1].text.startswith("-"):
+                idx += 1
+                continue
             idx += 2
             continue
         idx += 1
