@@ -97,12 +97,78 @@ class LoxihartOverhaulTests(unittest.TestCase):
             plan["node_tests"] = bad_spec
             with self.assertRaises(checkpoint.PawlError):
                 checkpoint.validate_plan_schema(plan)
+        (self.repo / "runner.mjs").write_text("console.log(process.argv.slice(2).join(','));\n", encoding="utf-8")
         unguarded_paths = checkpoint.resolve_paths(str(self.repo), "node-unguarded")
         checkpoint.init_checkpoint(unguarded_paths, self._strict_plan())
         checkpoint.snapshot_checkpoint(unguarded_paths)
-        for bypass_cmd in ("node --test case.mjs", "node --no-warnings --test case.mjs"):
-            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests"):
+        for bypass_cmd in (
+            "node --test case.mjs",
+            "node --no-warnings --test case.mjs",
+            "node '--test' case.mjs",
+            'node --no-warnings "--test" case.mjs',
+            "node --import hook.mjs --test case.mjs",
+            "/usr/bin/node --test case.mjs",
+            "env node --test case.mjs",
+            "env -i NODE_BIN=/usr/bin/node node --test case.mjs",
+            "timeout 60 node --test case.mjs",
+        ):
+            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=bypass_cmd):
                 checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", bypass_cmd)
+        for shell_bypass in (
+            "node --test case.mjs",
+            "node${IFS}--test case.mjs",
+            "node$IFS--test case.mjs",
+            "n'o'de --'t'est case.mjs",
+            "a=--test; node $a case.mjs",
+            "n=node; $n --test case.mjs",
+        ):
+            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=shell_bypass):
+                checkpoint.run_executable_gate(
+                    unguarded_paths, "behavior", "runner", "impl", shell_bypass, use_shell=True
+                )
+        for allowed_cmd in (
+            "node runner.mjs --test",
+            'node -e "console.log(\' --test \')"',
+            "node --test-reporter=tap runner.mjs",
+        ):
+            self.assertFalse(
+                checkpoint._has_unguarded_node_test(
+                    checkpoint.split_command_args(allowed_cmd), allowed_cmd, False
+                ),
+                msg=allowed_cmd,
+            )
+            self.assertFalse(checkpoint._has_unguarded_node_test(allowed_cmd, allowed_cmd, True), msg=allowed_cmd)
+            if shutil.which("node"):
+                res = checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", allowed_cmd)
+                self.assertEqual(res["verdict"], "pass", msg=allowed_cmd)
+        if shutil.which("node"):
+            for allowed_shell in ("node runner.mjs --test", 'node -e "console.log(\' --test \')"'):
+                res = checkpoint.run_executable_gate(
+                    unguarded_paths, "behavior", "runner", "impl", allowed_shell, use_shell=True
+                )
+                self.assertEqual(res["verdict"], "pass", msg=allowed_shell)
+        if os.name != "nt":
+            nested_dir = self.repo / "nested_tests"
+            nested_dir.mkdir()
+            real_case = nested_dir / "real_case.mjs"
+            real_case.write_text(
+                "import test from 'node:test';test('one',t=>{t.plan(1);t.assert.strictEqual(1,1)});\n",
+                encoding="utf-8",
+            )
+            os.symlink("real_case.mjs", nested_dir / "linked_case.mjs")
+            os.symlink(nested_dir, self.repo / "linked_dir", target_is_directory=True)
+            for idx, sym_rel in enumerate(("nested_tests/linked_case.mjs", "linked_dir/real_case.mjs")):
+                sym_plan = self._strict_plan()
+                sym_plan["node_tests"] = {"file": sym_rel, "names": ["one"]}
+                sym_paths = checkpoint.resolve_paths(str(self.repo), f"node-symlink-{idx}")
+                checkpoint.init_checkpoint(sym_paths, sym_plan)
+                checkpoint.snapshot_checkpoint(sym_paths)
+                with self.assertRaisesRegex(checkpoint.PawlError, "symlinked", msg=sym_rel):
+                    checkpoint.run_executable_gate(
+                        sym_paths, "behavior", "runner", "impl", f"node --test {sym_rel}"
+                    )
+            (self.repo / "linked_dir").unlink()
+            shutil.rmtree(nested_dir)
         plan["node_tests"] = {"file": "case.mjs", "names": ["one"]}
         checkpoint.init_checkpoint(paths, plan)
         checkpoint.snapshot_checkpoint(paths)
@@ -117,6 +183,10 @@ class LoxihartOverhaulTests(unittest.TestCase):
         major = int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"]))
         if major < 24:
             self.skipTest("Node 24+ required")
+        (self.repo / "imported_helper.mjs").write_text(
+            "import test from 'node:test';test('one',t=>{t.plan(1);t.assert.strictEqual([1].length,1)});\n",
+            encoding="utf-8",
+        )
         for label, body, verdict in [
             ("empty", "", "fail"),
             ("skip", "test.skip('one',()=>{});", "fail"),
@@ -125,6 +195,7 @@ class LoxihartOverhaulTests(unittest.TestCase):
             ("async", "test('one',async t=>{await t.assert.rejects(Promise.reject(Error()))});", "pass"),
             ("destructured", "test('one',t=>{t.plan(1);const {strictEqual}=t.assert;strictEqual([1].length,1)});", "pass"),
             ("floating", "test('one',t=>{t.assert.rejects(new Promise(()=>{}))});", "fail"),
+            ("imported", "import './imported_helper.mjs';", "fail"),
             ("wrong", "test('other',()=>{});", "fail"),
             ("mixed", "test('one',()=>{});test.skip('two',()=>{});", "fail"),
             ("failed", "test('one',t=>t.assert.ok(false));", "fail"),
@@ -144,6 +215,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
                 log = (paths.cp_dir / res["artifacts"][0]).read_text(encoding="utf-8")
                 if label == "trivial":
                     self.assertIn("TRUTHINESS_ONLY", log)
+                if label == "imported":
+                    self.assertIn("UNSUPPORTED_EVENT", log)
                 self.assertIn('"coverage":"' + ("MATCH" if verdict == "pass" else "BLOCK") + '"', log)
 
     def test_executable_run_gate_passes(self) -> None:

@@ -78,8 +78,9 @@ spaces. With node_tests present the behavior gate runs the bundled guard,
 rejects other commands and shell mode, and refuses manually recorded passes.
 Review the command log for observed names, states, counts and block reasons.
 
-Any missing, skipped, TODO, cancelled, failing, duplicate, unexpected or
-nested case blocks a match. Use t.plan and t.assert in reviewed tests.
+Any missing, skipped, TODO, cancelled, failing, duplicate, unexpected,
+nested or imported-helper case blocks a match; planned tests must be
+registered directly in the approved file. Use t.plan and t.assert in reviewed tests.
 On Node 24.22.3 the bundled preload records method names and outcomes without operands. Every passing test must complete at least one t.assert call. Caught failures, pending assertions and external assertion libraries alone block a match. Review the checks for business relevance.
 The guard runs trusted code and does not provide isolation or authorize release.
 Other plans using shell wrappers or package scripts retain exit-code semantics.

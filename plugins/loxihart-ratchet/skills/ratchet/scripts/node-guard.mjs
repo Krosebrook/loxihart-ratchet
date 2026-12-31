@@ -2,6 +2,8 @@
 import {run} from 'node:test';
 import {resolve} from 'node:path';
 import {realpathSync, statSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+const toPath=p=>typeof p==='string' && p.startsWith('file://') ? fileURLToPath(p) : p;
 const [file,manifest]=process.argv.slice(2);
 let required=null;
 try { required=JSON.parse(manifest); } catch { required=null; }
@@ -27,7 +29,10 @@ for await(const {type,data} of run({files:[resolve(file)],execArgv:['--import',h
   if(type==='test:summary' && !data.file){done=data; summaries++;}
   if(type!=='test:pass' && type!=='test:fail') continue;
   let sameEntry=false;
-  try { sameEntry=Boolean(data.entryFile) && realpathSync(data.entryFile)===canonicalTarget; } catch { sameEntry=false; }
+  try {
+    sameEntry=Boolean(data.entryFile) && realpathSync(toPath(data.entryFile))===canonicalTarget &&
+              Boolean(data.file) && realpathSync(toPath(data.file))===canonicalTarget;
+  } catch { sameEntry=false; }
   if(!sameEntry || data.nesting!==0 || data.details?.type!=='test') reasons.add('UNSUPPORTED_EVENT');
   const state=data.skip!==undefined && data.skip!==false?'SKIP':data.todo!==undefined && data.todo!==false?'TODO':type==='test:fail'?'FAIL':'PASS';
   rows.push({name:data.name,state});

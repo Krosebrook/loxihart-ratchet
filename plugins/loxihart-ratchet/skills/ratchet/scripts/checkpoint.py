@@ -50,6 +50,47 @@ SLOP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unfilled-placeholder", re.compile(r"\[(?:insert|TBD|TODO|company|your name)\b[^\]]{0,30}\]", re.IGNORECASE)),
 )
 
+NODE_SEPARATE_VALUE_OPTIONS: frozenset[str] = frozenset({
+    "-e",
+    "--eval",
+    "-p",
+    "--print",
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "-C",
+    "--conditions",
+    "--input-type",
+    "--env-file",
+    "--env-file-if-exists",
+    "--diagnostic-dir",
+    "--watch-path",
+    "--title",
+    "--redirect-warnings",
+    "--openssl-config",
+    "--icu-data-dir",
+    "--v8-pool-size",
+    "--heapsnapshot-signal",
+    "--prof-process",
+    "--inspect-port",
+    "--debug-port",
+    "--cpu-prof-dir",
+    "--cpu-prof-name",
+    "--cpu-prof-interval",
+    "--heap-prof-dir",
+    "--heap-prof-name",
+    "--heap-prof-interval",
+    "--secure-heap",
+    "--secure-heap-min",
+    "--tls-cipher-list",
+    "--localstorage-file",
+    "--disable-warning",
+    "--run",
+})
+ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
 
 class PawlError(ValueError):
     """Deterministic domain validation or state-transition failure."""
@@ -182,6 +223,243 @@ def split_command_args(command_str: str, is_windows: bool | None = None) -> list
     if in_token:
         tokens.append("".join(buf))
     return tokens
+
+
+def _is_node_binary(token: str) -> bool:
+    if ENV_ASSIGNMENT_RE.match(token):
+        return False
+    base = re.split(r"[/\\]", token)[-1].lower()
+    return base in ("node", "node.exe")
+
+
+def _argv_invokes_node_test(tokens: list[str]) -> bool:
+    """Return True when split argv invokes node or node.exe with an exact --test option."""
+    node_idx = next((idx for idx, tok in enumerate(tokens) if _is_node_binary(tok)), None)
+    if node_idx is None:
+        return False
+    idx = node_idx + 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--" or not tok.startswith("-") or tok == "-":
+            return False
+        if tok == "--test":
+            return True
+        if tok in NODE_SEPARATE_VALUE_OPTIONS:
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
+def _parse_shell_segments(command_str: str) -> tuple[list[list[tuple[str, bool]]], bool]:
+    """Parse a shell command string into segments of (word, has_expansion) pairs."""
+    segments: list[list[tuple[str, bool]]] = []
+    cur_seg: list[tuple[str, bool]] = []
+    buf: list[str] = []
+    in_word = False
+    has_exp = False
+    quote: str | None = None
+    idx = 0
+    length = len(command_str)
+
+    def flush_word() -> None:
+        nonlocal in_word, has_exp
+        if in_word:
+            cur_seg.append(("".join(buf), has_exp))
+            buf.clear()
+            in_word = False
+            has_exp = False
+
+    def flush_seg() -> None:
+        flush_word()
+        if cur_seg:
+            segments.append(list(cur_seg))
+            cur_seg.clear()
+
+    while idx < length:
+        ch = command_str[idx]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                buf.append(ch)
+            idx += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and idx + 1 < length:
+                nxt = command_str[idx + 1]
+                if nxt == "\n":
+                    idx += 2
+                    continue
+                if nxt == "\r" and idx + 2 < length and command_str[idx + 2] == "\n":
+                    idx += 3
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    buf.append(nxt)
+                    idx += 2
+                    continue
+            if ch == '"':
+                quote = None
+                idx += 1
+                continue
+            if ch in ("$", "`"):
+                has_exp = True
+            buf.append(ch)
+            idx += 1
+            continue
+
+        if ch == "\\" and idx + 1 < length:
+            nxt = command_str[idx + 1]
+            if nxt == "\n":
+                idx += 2
+                continue
+            if nxt == "\r" and idx + 2 < length and command_str[idx + 2] == "\n":
+                idx += 3
+                continue
+            if os.name != "nt" or nxt in ('"', "'"):
+                in_word = True
+                buf.append(nxt)
+                idx += 2
+                continue
+        if ch in ("'", '"'):
+            quote = ch
+            in_word = True
+            idx += 1
+            continue
+        if ch == "#" and not in_word:
+            nl = command_str.find("\n", idx)
+            if nl == -1:
+                break
+            idx = nl
+            continue
+        if ch in (";", "|", "&", "\n", "(", ")"):
+            flush_seg()
+            idx += 1
+            continue
+        if ch.isspace():
+            flush_word()
+            idx += 1
+            continue
+        if ch == "$":
+            flush_word()
+            if idx + 1 < length and command_str[idx + 1] == "{":
+                end = command_str.find("}", idx + 2)
+                if end == -1:
+                    return segments, True
+                cur_seg.append(("$EXP", True))
+                idx = end + 1
+                continue
+            if idx + 1 < length and command_str[idx + 1] == "(":
+                depth = 1
+                j = idx + 2
+                while j < length and depth > 0:
+                    if command_str[j] == "(":
+                        depth += 1
+                    elif command_str[j] == ")":
+                        depth -= 1
+                    j += 1
+                if depth != 0:
+                    return segments, True
+                inner_segs, inner_bad = _parse_shell_segments(command_str[idx + 2 : j - 1])
+                if inner_bad:
+                    return segments, True
+                segments.extend(inner_segs)
+                cur_seg.append(("$EXP", True))
+                idx = j
+                continue
+            m_var = re.match(r"\$[A-Za-z_][A-Za-z0-9_]*", command_str[idx:])
+            if m_var:
+                cur_seg.append(("$EXP", True))
+                idx += m_var.end()
+                continue
+            in_word = True
+            has_exp = True
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch == "`":
+            flush_word()
+            end = command_str.find("`", idx + 1)
+            if end == -1:
+                return segments, True
+            inner_segs, inner_bad = _parse_shell_segments(command_str[idx + 1 : end])
+            if inner_bad:
+                return segments, True
+            segments.extend(inner_segs)
+            cur_seg.append(("$EXP", True))
+            idx = end + 1
+            continue
+        if ch == "%":
+            m_pct = re.match(r"%[A-Za-z_][A-Za-z0-9_]*%", command_str[idx:])
+            if m_pct:
+                flush_word()
+                cur_seg.append(("$EXP", True))
+                idx += m_pct.end()
+                continue
+        in_word = True
+        buf.append(ch)
+        idx += 1
+
+    flush_seg()
+    return segments, quote is not None
+
+
+def _shell_invokes_node_test(command_str: str, depth: int = 0) -> bool:
+    """Detect direct or shell-obfuscated node --test invocations while allowing script args."""
+    if depth > 4:
+        return True
+    segments, malformed = _parse_shell_segments(command_str)
+    if malformed:
+        lowered = command_str.lower()
+        return "node" in lowered or "--test" in lowered
+
+    for seg in segments:
+        words = [w for w, _ in seg]
+        if _argv_invokes_node_test(words):
+            return True
+
+        cmd_idx = next((i for i, (w, _) in enumerate(seg) if not ENV_ASSIGNMENT_RE.match(w)), None)
+        if cmd_idx is None:
+            continue
+
+        if seg[cmd_idx][0] == "eval":
+            if any(exp for _, exp in seg[cmd_idx + 1 :]):
+                if any("node" in w.lower() or "--test" in w for w, _ in seg[cmd_idx + 1 :]):
+                    return True
+            if _shell_invokes_node_test(" ".join(words[cmd_idx + 1 :]), depth + 1):
+                return True
+
+        node_idx = next((i for i, (w, _) in enumerate(seg) if _is_node_binary(w)), None)
+        if node_idx is not None:
+            idx = node_idx + 1
+            while idx < len(seg):
+                tok, exp = seg[idx]
+                if exp:
+                    return True
+                if tok == "--" or not tok.startswith("-") or tok == "-":
+                    break
+                if tok == "--test":
+                    return True
+                if tok in NODE_SEPARATE_VALUE_OPTIONS:
+                    idx += 2
+                    continue
+                idx += 1
+        elif seg[cmd_idx][1]:
+            idx = cmd_idx + 1
+            while idx < len(seg):
+                tok, exp = seg[idx]
+                if tok == "--" or (not exp and not tok.startswith("-") and tok != "-"):
+                    break
+                if tok == "--test":
+                    return True
+                idx += 1
+    return False
+
+
+def _has_unguarded_node_test(cmd_arg: str | list[str], command_str: str, use_shell: bool) -> bool:
+    if not use_shell and isinstance(cmd_arg, list):
+        return _argv_invokes_node_test(cmd_arg)
+    return _shell_invokes_node_test(command_str)
 
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -923,7 +1201,7 @@ def run_executable_gate(
             cmd_arg = ["node", str(guard), spec["file"], json.dumps(spec["names"])]
         elif gate_name == "behavior":
             check_rule(
-                not re.search(r"(?:^|[\s/\\])node(?:\.exe)?(?:\s+[^;&|\n]*?)?\s+--test(?:[-=\s]|$)", command_str),
+                not _has_unguarded_node_test(cmd_arg, command_str, use_shell),
                 "Direct node --test behavior checks require a node_tests plan",
             )
 
