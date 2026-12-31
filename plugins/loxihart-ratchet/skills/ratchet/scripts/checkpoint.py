@@ -380,6 +380,15 @@ def validate_plan_schema(plan: Any) -> dict[str, Any]:
             type(plan["require_adversarial_layers"]) is bool,
             "Plan field 'require_adversarial_layers' must be a strict boolean",
         )
+    if "node_tests" in plan:
+        spec = plan["node_tests"]
+        check_rule(isinstance(spec, dict), "node_tests must be an object")
+        file, names = spec.get("file"), spec.get("names")
+        check_rule(is_text(file) and bool(re.fullmatch(r"[A-Za-z0-9_./-]+", file))
+                   and not file.startswith(("/", "-")) and ".." not in file.split("/"),
+                   "node_tests requires a project-relative file")
+        check_rule(isinstance(names, list) and bool(names) and all(is_text(n) for n in names)
+                   and len(set(names)) == len(names), "node_tests requires unique nonempty names")
     return plan
 
 
@@ -862,6 +871,9 @@ def _record_gate_report_unlocked(paths: PawlPaths, report_data: dict[str, Any]) 
 def record_gate_report(paths: PawlPaths, report_data: dict[str, Any]) -> dict[str, Any]:
     check_rule(paths.cp_dir.is_dir(), f"Missing checkpoint directory: {paths.cp_dir}")
     with checkpoint_lock(paths.cp_dir):
+        plan, _ = load_checkpoint_pair(paths.cp_dir)
+        if "node_tests" in plan and isinstance(report_data, dict) and report_data.get("gate") == "behavior":
+            check_rule(report_data.get("verdict") != "pass", "node_tests requires run-gate for behavior passes")
         return _record_gate_report_unlocked(paths, report_data)
 
 
@@ -893,6 +905,20 @@ def run_executable_gate(
         env["PYTHONUTF8"] = "1"
         cmd_arg: str | list[str] = command_str if use_shell else split_command_args(command_str)
         check_rule(bool(cmd_arg), "Executable command string parsed to zero arguments")
+
+        spec = plan.get("node_tests") if gate_name == "behavior" else None
+        if spec:
+            check_rule(not use_shell and cmd_arg in (
+                ["node", "--test", spec["file"]],
+                ["node", "--test", "--test-reporter=tap", spec["file"]],
+            ), "node_tests requires node --test FILE matching the plan, without --shell")
+            file = (paths.repo_root / spec["file"]).resolve()
+            check_rule(file.is_relative_to(paths.repo_root.resolve()), "Test file outside repository")
+            guard = Path(__file__).resolve().with_name("node-guard.mjs")
+            cmd_arg = ["node", str(guard), spec["file"], json.dumps(spec["names"])]
+        elif gate_name == "behavior":
+            check_rule(not re.search(r"(?:^|[\s/\\])node(?:\.exe)?\s+--test(?:\s|$)", command_str),
+                       "Direct node --test behavior checks require a node_tests plan")
 
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
@@ -949,6 +975,15 @@ def run_executable_gate(
         elif exit_code != 0:
             findings.append(f"Command exited with non-zero status {exit_code}: {command_str}")
 
+        if spec and not findings:
+            try:
+                result = json.loads(stdout_txt)
+            except ValueError:
+                result = None
+            if not (isinstance(result, dict) and result.get("coverage") == "MATCH"
+                    and result.get("required") == spec["names"] and result.get("file") == spec["file"]):
+                findings.append("Missing or mismatched Node coverage evidence")
+
         if not skip_hygiene:
             findings.extend(scan_workspace_hygiene(paths.repo_root, check_slop=check_slop))
 
@@ -967,6 +1002,7 @@ def run_executable_gate(
             paths.cp_dir / meta_rel,
             {
                 "command": command_str,
+                "node_tests": spec,
                 "exit_code": exit_code,
                 "duration_ms": duration_ms,
                 "timed_out": timed_out,

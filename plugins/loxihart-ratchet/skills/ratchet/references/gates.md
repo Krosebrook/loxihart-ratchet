@@ -55,3 +55,39 @@ When `agreement_streak` reaches `3` or higher, include `"streak_challenge"` (`>=
 ## Approval and commit attestation
 
 For `approval`, include `"authority": "human"` (or `"explicit-delegation"` naming the user's prior bounded instruction in `summary` and attached `evidence/`). After closing the checkpoint and committing the reviewed slice, call `attest` to emit `.ratchet/receipts/<slug>.json` (HMAC-signed when `RATCHET_RECEIPT_KEY` is set) and attach a `refs/notes/ratchet` Git note verified with `verify-receipt --require-git-note` (or `--require-hmac` in stateless CI).
+
+### Node behavior checks
+
+For Node 24 flat node:test suites, add this property to the approved plan
+before snapshotting. The two names below are the complete expected set.
+
+```json
+{
+  "node_tests": {
+    "file": "tests/bounds.test.mjs",
+    "names": ["clamps high", "keeps low"]
+  }
+}
+```
+
+Use run-gate with the normal actor and session arguments and
+`--gate behavior --cmd "node --test tests/bounds.test.mjs"`. Direct node --test
+behavior commands require a plan entry. The only supported extra option is
+--test-reporter=tap before the file. Use one project-relative path without
+spaces. With node_tests present the behavior gate runs the bundled guard,
+rejects other commands and shell mode, and refuses manually recorded passes.
+Review the command log for observed names, states, counts and block reasons.
+
+Any missing, skipped, TODO, cancelled, failing, duplicate, unexpected or
+nested case blocks a match. Use t.plan and t.assert in reviewed tests.
+On Node 24.22.3 the bundled preload records method names and outcomes without operands. Every passing test must complete at least one t.assert call. Caught failures, pending assertions and external assertion libraries alone block a match. Review the checks for business relevance.
+The guard runs trusted code and does not provide isolation or authorize release.
+Other plans using shell wrappers or package scripts retain exit-code semantics.
+When delegating to an external verifier, require that verifier to enforce its
+own approved test list. UI, independent reviews and approval remain separate.
+
+Each guarded test must include at least one completed assertion beyond
+`t.assert.ok`. A truthiness-only test blocks with `TRUTHINESS_ONLY`, even
+for a real predicate. Compare the observed outcome with a reviewed expected
+value or check an expected exception. Constant comparisons can still pass.
+Use fault injection to check that the assertion detects a changed outcome.
