@@ -1,6 +1,6 @@
 # Operator runbook for Kyle (`Krosebrook/loxihart-ratchet`)
 
-Operational manual for maintaining, releasing, securing, and enforcing `Krosebrook/loxihart-ratchet` (Pawl Ledger v1.0.0) across the Loxihart engineering estate.
+Operational manual for maintaining, releasing, securing, and enforcing `Krosebrook/loxihart-ratchet` (Pawl Ledger v1.1.0) across the Loxihart engineering estate.
 
 ## 1. Post-merge branch cleanup and remote hygiene
 
