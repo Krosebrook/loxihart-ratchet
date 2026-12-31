@@ -88,10 +88,22 @@ class LoxihartOverhaulTests(unittest.TestCase):
     def test_node_contract_rejects_unplanned_evidence(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "node-contract")
         plan = self._strict_plan()
-        plan["node_tests"] = {"file": "case.mjs", "names": ["one", "one"]}
-        with self.assertRaises(checkpoint.PawlError):
-            checkpoint.validate_plan_schema(plan)
-        plan["node_tests"]["names"] = ["one"]
+        for bad_spec in (
+            {"file": "case.mjs", "names": ["one", "one"]},
+            {"file": ".", "names": ["one"]},
+            {"file": "./case.mjs", "names": ["one"]},
+            {"file": "tests//case.mjs", "names": ["one"]},
+        ):
+            plan["node_tests"] = bad_spec
+            with self.assertRaises(checkpoint.PawlError):
+                checkpoint.validate_plan_schema(plan)
+        unguarded_paths = checkpoint.resolve_paths(str(self.repo), "node-unguarded")
+        checkpoint.init_checkpoint(unguarded_paths, self._strict_plan())
+        checkpoint.snapshot_checkpoint(unguarded_paths)
+        for bypass_cmd in ("node --test case.mjs", "node --no-warnings --test case.mjs"):
+            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests"):
+                checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", bypass_cmd)
+        plan["node_tests"] = {"file": "case.mjs", "names": ["one"]}
         checkpoint.init_checkpoint(paths, plan)
         checkpoint.snapshot_checkpoint(paths)
         for command in ("node --test other.mjs", "echo ok"):
@@ -111,6 +123,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             ("noop", "test('one',()=>{});", "fail"),
             ("caught", "test('one',t=>{try{t.assert.ok(false)}catch{}});", "fail"),
             ("async", "test('one',async t=>{await t.assert.rejects(Promise.reject(Error()))});", "pass"),
+            ("destructured", "test('one',t=>{t.plan(1);const {strictEqual}=t.assert;strictEqual([1].length,1)});", "pass"),
+            ("floating", "test('one',t=>{t.assert.rejects(new Promise(()=>{}))});", "fail"),
             ("wrong", "test('other',()=>{});", "fail"),
             ("mixed", "test('one',()=>{});test.skip('two',()=>{});", "fail"),
             ("failed", "test('one',t=>t.assert.ok(false));", "fail"),

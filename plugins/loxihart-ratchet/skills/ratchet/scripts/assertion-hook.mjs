@@ -7,7 +7,8 @@ beforeEach(t => {
   const calls = [];
   receipts.set(t, calls);
   // Node binds t.plan when its lazy assertion object is first accessed.
-  const getter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(t), 'assert').get;
+  const getter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(t), 'assert')?.get;
+  if (typeof getter !== 'function') return;
   Object.defineProperty(t, 'assert', {configurable: true, get() {
     const api = getter.call(t);
     Object.defineProperty(t, 'assert', {value: api});
@@ -18,11 +19,13 @@ beforeEach(t => {
 function instrument(api, calls) {
   for (const method of Object.keys(api)) {
     const check = api[method];
+    if (typeof check !== 'function') continue;
     api[method] = function (...args) {
       const call = {method, state: 'PENDING'};
       calls.push(call);
+      const receiver = this === undefined ? api : this;
       try {
-        const result = check.apply(this, args);
+        const result = check.apply(receiver, args);
         if (result && typeof result.then === 'function') {
           return result.then(value => {
             call.state = 'PASS';
@@ -42,5 +45,8 @@ function instrument(api, calls) {
   }
 }
 afterEach(t => {
-  t.diagnostic(tag + JSON.stringify({name: t.name, calls: receipts.get(t)}));
+  const calls = receipts.get(t);
+  if (calls !== undefined) {
+    t.diagnostic(tag + JSON.stringify({name: t.name, calls}));
+  }
 });

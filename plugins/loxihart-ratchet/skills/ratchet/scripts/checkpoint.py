@@ -385,8 +385,9 @@ def validate_plan_schema(plan: Any) -> dict[str, Any]:
         check_rule(isinstance(spec, dict), "node_tests must be an object")
         file, names = spec.get("file"), spec.get("names")
         check_rule(is_text(file) and bool(re.fullmatch(r"[A-Za-z0-9_./-]+", file))
-                   and not file.startswith(("/", "-")) and ".." not in file.split("/"),
-                   "node_tests requires a project-relative file")
+                   and not file.startswith(("/", "-"))
+                   and all(seg not in ("", ".", "..") for seg in file.split("/")),
+                   "node_tests requires a normalized project-relative file")
         check_rule(isinstance(names, list) and bool(names) and all(is_text(n) for n in names)
                    and len(set(names)) == len(names), "node_tests requires unique nonempty names")
     return plan
@@ -912,13 +913,19 @@ def run_executable_gate(
                 ["node", "--test", spec["file"]],
                 ["node", "--test", "--test-reporter=tap", spec["file"]],
             ), "node_tests requires node --test FILE matching the plan, without --shell")
-            file = (paths.repo_root / spec["file"]).resolve()
+            cur = paths.repo_root
+            for part in spec["file"].split("/"):
+                cur = cur / part
+                check_rule(not cur.is_symlink(), "node_tests refuses symlinked test paths")
+            file = cur.resolve()
             check_rule(file.is_relative_to(paths.repo_root.resolve()), "Test file outside repository")
             guard = Path(__file__).resolve().with_name("node-guard.mjs")
             cmd_arg = ["node", str(guard), spec["file"], json.dumps(spec["names"])]
         elif gate_name == "behavior":
-            check_rule(not re.search(r"(?:^|[\s/\\])node(?:\.exe)?\s+--test(?:\s|$)", command_str),
-                       "Direct node --test behavior checks require a node_tests plan")
+            check_rule(
+                not re.search(r"(?:^|[\s/\\])node(?:\.exe)?(?:\s+[^;&|\n]*?)?\s+--test(?:[-=\s]|$)", command_str),
+                "Direct node --test behavior checks require a node_tests plan",
+            )
 
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
