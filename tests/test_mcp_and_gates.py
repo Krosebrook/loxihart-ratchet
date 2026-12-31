@@ -107,10 +107,18 @@ class LoxihartOverhaulTests(unittest.TestCase):
             "node '--test' case.mjs",
             'node --no-warnings "--test" case.mjs',
             "node --import hook.mjs --test case.mjs",
+            "node --test-name-pattern foo --test case.mjs",
+            "node --test-reporter tap --test case.mjs",
             "/usr/bin/node --test case.mjs",
             "env node --test case.mjs",
             "env -i NODE_BIN=/usr/bin/node node --test case.mjs",
+            "env -u node node --test case.mjs",
+            "env --unset=node node --test case.mjs",
+            "env -iu node node --test case.mjs",
             "timeout 60 node --test case.mjs",
+            "timeout -k 5 60 env -u node node --test case.mjs",
+            "sh -c 'node --test case.mjs'",
+            'bash -lc "node --test case.mjs"',
         ):
             with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=bypass_cmd):
                 checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", bypass_cmd)
@@ -120,7 +128,16 @@ class LoxihartOverhaulTests(unittest.TestCase):
             "node$IFS--test case.mjs",
             "n'o'de --'t'est case.mjs",
             "a=--test; node $a case.mjs",
+            'OPT=--test; node "$OPT" case.mjs',
+            'OPT=test; node "--$OPT" case.mjs',
+            'VAL="x --test"; node --title=$VAL case.mjs',
+            'VAL="x --test"; node --title $VAL case.mjs',
             "n=node; $n --test case.mjs",
+            "env -u node node --test case.mjs",
+            "node --test-name-pattern foo --test case.mjs",
+            "sh -c 'node --test case.mjs'",
+            "sh -c -- 'node --test case.mjs'",
+            'CMD="node --test case.mjs"; sh -c "$CMD"',
         ):
             with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=shell_bypass):
                 checkpoint.run_executable_gate(
@@ -128,8 +145,10 @@ class LoxihartOverhaulTests(unittest.TestCase):
                 )
         for allowed_cmd in (
             "node runner.mjs --test",
+            "node runner.mjs node --test",
             'node -e "console.log(\' --test \')"',
             "node --test-reporter=tap runner.mjs",
+            'node --title="behavior" runner.mjs',
         ):
             self.assertFalse(
                 checkpoint._has_unguarded_node_test(
@@ -141,12 +160,29 @@ class LoxihartOverhaulTests(unittest.TestCase):
             if shutil.which("node"):
                 res = checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", allowed_cmd)
                 self.assertEqual(res["verdict"], "pass", msg=allowed_cmd)
+        allowed_posix_shell = (
+            'TITLE=behavior; node --title="$TITLE" runner.mjs',
+            'TITLE="my --test title"; node --title="$TITLE" runner.mjs',
+            'TITLE=behavior; node "--title=$TITLE" runner.mjs',
+            'TITLE=behavior; node --title "$TITLE" runner.mjs',
+            'MSG=ok; node -e "console.log(\'$MSG\')"',
+            "env -u node node runner.mjs --test",
+            "sh -c 'TITLE=behavior; node --title=\"$TITLE\" runner.mjs'",
+        )
+        for shell_cmd in allowed_posix_shell:
+            self.assertFalse(checkpoint._has_unguarded_node_test(shell_cmd, shell_cmd, True), msg=shell_cmd)
         if shutil.which("node"):
             for allowed_shell in ("node runner.mjs --test", 'node -e "console.log(\' --test \')"'):
                 res = checkpoint.run_executable_gate(
                     unguarded_paths, "behavior", "runner", "impl", allowed_shell, use_shell=True
                 )
                 self.assertEqual(res["verdict"], "pass", msg=allowed_shell)
+            if os.name != "nt":
+                for shell_cmd in allowed_posix_shell:
+                    res = checkpoint.run_executable_gate(
+                        unguarded_paths, "behavior", "runner", "impl", shell_cmd, use_shell=True
+                    )
+                    self.assertEqual(res["verdict"], "pass", msg=shell_cmd)
         if os.name != "nt":
             nested_dir = self.repo / "nested_tests"
             nested_dir.mkdir()
