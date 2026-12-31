@@ -50,6 +50,88 @@ SLOP_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("unfilled-placeholder", re.compile(r"\[(?:insert|TBD|TODO|company|your name)\b[^\]]{0,30}\]", re.IGNORECASE)),
 )
 
+NODE_SEPARATE_VALUE_OPTIONS: frozenset[str] = frozenset({
+    "-e",
+    "--eval",
+    "-p",
+    "--print",
+    "-r",
+    "--require",
+    "--import",
+    "--loader",
+    "--experimental-loader",
+    "-C",
+    "--conditions",
+    "--input-type",
+    "--env-file",
+    "--env-file-if-exists",
+    "--diagnostic-dir",
+    "--watch-path",
+    "--title",
+    "--redirect-warnings",
+    "--openssl-config",
+    "--icu-data-dir",
+    "--v8-pool-size",
+    "--heapsnapshot-signal",
+    "--inspect-port",
+    "--debug-port",
+    "--cpu-prof-dir",
+    "--cpu-prof-name",
+    "--cpu-prof-interval",
+    "--heap-prof-dir",
+    "--heap-prof-name",
+    "--heap-prof-interval",
+    "--secure-heap",
+    "--secure-heap-min",
+    "--tls-cipher-list",
+    "--localstorage-file",
+    "--disable-warning",
+    "--run",
+    "--experimental-config-file",
+    "--experimental-default-type",
+    "--dns-result-order",
+    "--network-family-autoselection-attempt-timeout",
+    "--max-http-header-size",
+    "--report-directory",
+    "--report-dir",
+    "--report-filename",
+    "--report-signal",
+    "--use-largepages",
+    "--allow-fs-read",
+    "--allow-fs-write",
+    "--test-name-pattern",
+    "--test-skip-pattern",
+    "--test-reporter",
+    "--test-reporter-destination",
+    "--test-concurrency",
+    "--test-timeout",
+    "--test-shard",
+    "--test-isolation",
+    "--test-global-setup",
+    "--test-rerun-failures",
+    "--test-coverage-branches",
+    "--test-coverage-functions",
+    "--test-coverage-lines",
+    "--test-coverage-include",
+    "--test-coverage-exclude",
+})
+POSIX_SHELL_STEMS: frozenset[str] = frozenset({"sh", "bash", "dash", "zsh", "ksh", "ash", "mksh"})
+POWERSHELL_STEMS: frozenset[str] = frozenset({"powershell", "pwsh"})
+KNOWN_NON_WRAPPER_STEMS: frozenset[str] = frozenset({
+    "echo",
+    "printf",
+    "true",
+    "false",
+    "test",
+    "[",
+    "git",
+    "python",
+    "python3",
+    "py",
+    "pytest",
+})
+ENV_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
 
 class PawlError(ValueError):
     """Deterministic domain validation or state-transition failure."""
@@ -182,6 +264,1026 @@ def split_command_args(command_str: str, is_windows: bool | None = None) -> list
     if in_token:
         tokens.append("".join(buf))
     return tokens
+
+
+@dataclass(frozen=True)
+class _ShellWord:
+    text: str
+    literal_prefix: str
+    has_exp: bool
+    can_split: bool
+
+
+def _binary_stem(token: str) -> str:
+    if ENV_ASSIGNMENT_RE.match(token):
+        return ""
+    base = re.split(r"[/\\]", token)[-1].lower()
+    return base[:-4] if base.endswith(".exe") else base
+
+
+def _is_node_binary(token: str) -> bool:
+    if ENV_ASSIGNMENT_RE.match(token):
+        return False
+    base = re.split(r"[/\\]", token)[-1].lower()
+    return base in ("node", "node.exe")
+
+
+def _is_env_assignment_word(word: _ShellWord) -> bool:
+    return bool(ENV_ASSIGNMENT_RE.match(word.literal_prefix))
+
+
+def _is_safe_expanded_node_option(word: _ShellWord) -> bool:
+    """Allow non-splitting shell expansions confined to a fixed option's value (such as --title="$TITLE")."""
+    if word.can_split:
+        return False
+    if "=" in word.literal_prefix:
+        opt_name = word.literal_prefix.split("=", 1)[0]
+        return opt_name.startswith("-") and opt_name not in ("-", "--", "--test")
+    return word.literal_prefix.startswith(("-e", "-p", "-r", "-C"))
+
+
+def _segment_node_options_have_test(seg: list[_ShellWord], start_idx: int) -> tuple[bool, bool]:
+    """Scan options following a node binary. Returns (saw_literal_test, saw_unsafe_expansion)."""
+    idx = start_idx
+    while idx < len(seg):
+        w = seg[idx]
+        if w.has_exp:
+            if _is_safe_expanded_node_option(w):
+                idx += 1
+                continue
+            if not w.can_split and w.literal_prefix and not w.literal_prefix.startswith("-"):
+                return False, False
+            return False, True
+        tok = w.text
+        if tok == "--" or not tok.startswith("-") or tok == "-":
+            return False, False
+        if tok == "--test" or tok.startswith("--test="):
+            return True, False
+        if tok in NODE_SEPARATE_VALUE_OPTIONS:
+            if idx + 1 >= len(seg):
+                return False, False
+            if seg[idx + 1].can_split:
+                return False, True
+            idx += 2
+            continue
+        idx += 1
+    return False, False
+
+
+def _unwrap_segment_command(
+    seg: list[_ShellWord],
+    allow_leading_assignments: bool,
+) -> tuple[list[_ShellWord], int | None, list[_ShellWord], bool]:
+    """Strip command wrappers (env, timeout, nice, stdbuf, sudo, time, exec, sh -c) to locate target executable."""
+    cur_seg = list(seg)
+    idx = 0
+    n = len(cur_seg)
+    nested_payloads: list[_ShellWord] = []
+    allow_assign = allow_leading_assignments
+    env_splits = 0
+
+    while idx < n:
+        if allow_assign:
+            while idx < n and _is_env_assignment_word(cur_seg[idx]):
+                idx += 1
+        if idx >= n:
+            return cur_seg, None, nested_payloads, False
+        if cur_seg[idx].has_exp:
+            return cur_seg, idx, nested_payloads, False
+
+        stem = _binary_stem(cur_seg[idx].text)
+        if stem == "env":
+            idx += 1
+            allow_assign = True
+            while idx < n:
+                w = cur_seg[idx]
+                lp = w.literal_prefix
+                if not w.can_split and lp.startswith("--split-string="):
+                    env_splits += 1
+                    if env_splits > 8:
+                        return cur_seg, None, nested_payloads, True
+                    raw_val = w.text.split("=", 1)[1]
+                    sp_segs, sp_bad = _parse_shell_segments(raw_val, split_operators=False)
+                    if sp_bad:
+                        return cur_seg, None, nested_payloads, True
+                    sp_words = [item for sub in sp_segs for item in sub]
+                    cur_seg = [*cur_seg[:idx], *sp_words, *cur_seg[idx + 1 :]]
+                    n = len(cur_seg)
+                    continue
+                if w.has_exp:
+                    if _is_env_assignment_word(w) and not w.can_split:
+                        idx += 1
+                        continue
+                    if lp.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t == "-" or ENV_ASSIGNMENT_RE.match(t):
+                    idx += 1
+                    continue
+                if t in ("-S", "--split-string"):
+                    env_splits += 1
+                    if env_splits > 8:
+                        return cur_seg, None, nested_payloads, True
+                    if idx + 1 >= n:
+                        return cur_seg, None, nested_payloads, False
+                    op_w = cur_seg[idx + 1]
+                    if op_w.can_split:
+                        return cur_seg, None, nested_payloads, True
+                    sp_segs, sp_bad = _parse_shell_segments(op_w.text, split_operators=False)
+                    if sp_bad:
+                        return cur_seg, None, nested_payloads, True
+                    sp_words = [item for sub in sp_segs for item in sub]
+                    cur_seg = [*cur_seg[:idx], *sp_words, *cur_seg[idx + 2 :]]
+                    n = len(cur_seg)
+                    continue
+                if t in ("-u", "--unset", "-C", "--chdir", "-a", "--argv0", "-P"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    did_split = False
+                    for pos, ch in enumerate(flags):
+                        if ch == "S":
+                            env_splits += 1
+                            if env_splits > 8:
+                                return cur_seg, None, nested_payloads, True
+                            rem = flags[pos + 1 :]
+                            if rem:
+                                sp_segs, sp_bad = _parse_shell_segments(rem, split_operators=False)
+                                if sp_bad:
+                                    return cur_seg, None, nested_payloads, True
+                                sp_words = [item for sub in sp_segs for item in sub]
+                                cur_seg = [*cur_seg[:idx], *sp_words, *cur_seg[idx + 1 :]]
+                            else:
+                                if idx + 1 >= n:
+                                    return cur_seg, None, nested_payloads, False
+                                op_w = cur_seg[idx + 1]
+                                if op_w.can_split:
+                                    return cur_seg, None, nested_payloads, True
+                                sp_segs, sp_bad = _parse_shell_segments(op_w.text, split_operators=False)
+                                if sp_bad:
+                                    return cur_seg, None, nested_payloads, True
+                                sp_words = [item for sub in sp_segs for item in sub]
+                                cur_seg = [*cur_seg[:idx], *sp_words, *cur_seg[idx + 2 :]]
+                            n = len(cur_seg)
+                            did_split = True
+                            break
+                        if ch in ("u", "C", "a", "P"):
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if did_split:
+                        continue
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                if t.startswith("--"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        allow_assign = False
+        if stem == "timeout":
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-k", "--kill-after", "-s", "--signal"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    for pos, ch in enumerate(flags):
+                        if ch in ("k", "s"):
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                if t.startswith("--"):
+                    idx += 1
+                    continue
+                break
+            if idx < n:
+                if cur_seg[idx].can_split:
+                    return cur_seg, None, nested_payloads, True
+                idx += 1
+            continue
+
+        if stem == "nice":
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-n", "--adjustment"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if stem == "stdbuf":
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-i", "--input", "-o", "--output", "-e", "--error"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    for pos, ch in enumerate(flags):
+                        if ch in ("i", "o", "e"):
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                if t.startswith("--"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if stem in ("sudo", "doas"):
+            val_opts = (
+                {"-u", "-C", "-a"}
+                if stem == "doas"
+                else {
+                    "-u",
+                    "--user",
+                    "-g",
+                    "--group",
+                    "-C",
+                    "--close-from",
+                    "-D",
+                    "--chdir",
+                    "-h",
+                    "--host",
+                    "-p",
+                    "--prompt",
+                    "-r",
+                    "--role",
+                    "-t",
+                    "--type",
+                    "-T",
+                    "--command-timeout",
+                    "-U",
+                    "--other-user",
+                    "-R",
+                    "--chroot",
+                }
+            )
+            short_val_chars = "uCa" if stem == "doas" else "ugCDhprtTUR"
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t in val_opts:
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    for pos, ch in enumerate(flags):
+                        if ch in short_val_chars:
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                if t.startswith("--"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if stem == "time":
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-f", "--format", "-o", "--output"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    for pos, ch in enumerate(flags):
+                        if ch in ("f", "o"):
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                if t.startswith("--"):
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if stem == "exec":
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t == "-a":
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    for pos, ch in enumerate(flags):
+                        if ch == "a":
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                break
+            continue
+
+        if stem == "command":
+            idx += 1
+            lookup_only = False
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("-") and len(t) > 1:
+                    if "v" in t[1:] or "V" in t[1:]:
+                        lookup_only = True
+                    idx += 1
+                    continue
+                break
+            if lookup_only:
+                return cur_seg, None, nested_payloads, False
+            continue
+
+        if stem in ("nohup", "setsid", "builtin"):
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if w.literal_prefix.startswith("-") or w.text.startswith("-"):
+                        return cur_seg, None, nested_payloads, True
+                    return cur_seg, idx, nested_payloads, w.can_split
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t.startswith("-") and len(t) > 1:
+                    idx += 1
+                    continue
+                break
+            continue
+
+        if stem in POSIX_SHELL_STEMS:
+            idx += 1
+            has_c_flag = False
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    if has_c_flag:
+                        nested_payloads.append(w)
+                        return cur_seg, None, nested_payloads, False
+                    return cur_seg, None, nested_payloads, True
+                t = w.text
+                if t == "--":
+                    idx += 1
+                    break
+                if t in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-") and not t.startswith("--") and len(t) > 1:
+                    flags = t[1:]
+                    consumed_next = False
+                    for pos, ch in enumerate(flags):
+                        if ch == "c":
+                            has_c_flag = True
+                        elif ch in ("o", "O"):
+                            if pos == len(flags) - 1:
+                                consumed_next = True
+                            break
+                    if consumed_next and idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2 if consumed_next else 1
+                    continue
+                if t.startswith(("+", "--")):
+                    idx += 1
+                    continue
+                break
+            if has_c_flag and idx < n:
+                nested_payloads.append(cur_seg[idx])
+            return cur_seg, None, nested_payloads, False
+
+        if stem == "cmd":
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    return cur_seg, None, nested_payloads, True
+                t = w.text
+                tl = t.lower()
+                if tl in ("/c", "/k", "-c"):
+                    if idx + 1 < n:
+                        joined = " ".join(item.text for item in cur_seg[idx + 1 :])
+                        any_exp = any(item.has_exp for item in cur_seg[idx + 1 :])
+                        nested_payloads.append(_ShellWord(joined, "" if any_exp else joined, any_exp, any_exp))
+                    return cur_seg, None, nested_payloads, False
+                if tl.startswith(("/c", "/k")) and len(tl) > 2:
+                    joined = " ".join([t[2:], *(item.text for item in cur_seg[idx + 1 :])]).strip()
+                    any_exp = any(item.has_exp for item in cur_seg[idx + 1 :])
+                    nested_payloads.append(_ShellWord(joined, "" if any_exp else joined, any_exp, any_exp))
+                    return cur_seg, None, nested_payloads, False
+                if t.startswith(("/", "-")):
+                    idx += 1
+                    continue
+                break
+            return cur_seg, None, nested_payloads, False
+
+        if stem in POWERSHELL_STEMS:
+            idx += 1
+            while idx < n:
+                w = cur_seg[idx]
+                if w.has_exp:
+                    return cur_seg, None, nested_payloads, True
+                t = w.text
+                tl = t.lower()
+                if tl in ("-c", "-command"):
+                    if idx + 1 < n:
+                        joined = " ".join(item.text for item in cur_seg[idx + 1 :])
+                        any_exp = any(item.has_exp for item in cur_seg[idx + 1 :])
+                        nested_payloads.append(_ShellWord(joined, "" if any_exp else joined, any_exp, any_exp))
+                    return cur_seg, None, nested_payloads, False
+                if tl in ("-e", "-ec", "-enc", "-encodedcommand"):
+                    nested_payloads.append(_ShellWord("node --test", "", True, True))
+                    return cur_seg, None, nested_payloads, True
+                if tl in ("-f", "-file"):
+                    return cur_seg, None, nested_payloads, False
+                if tl in ("-executionpolicy", "-ep", "-windowstyle", "-inputformat", "-outputformat"):
+                    if idx + 1 < n and cur_seg[idx + 1].can_split:
+                        return cur_seg, None, nested_payloads, True
+                    idx += 2
+                    continue
+                if t.startswith("-"):
+                    idx += 1
+                    continue
+                break
+            return cur_seg, None, nested_payloads, False
+
+        return cur_seg, idx, nested_payloads, False
+
+    return cur_seg, None, nested_payloads, False
+
+
+def _argv_invokes_node_test(tokens: list[str], depth: int = 0) -> bool:
+    """Return True when split argv invokes node or node.exe with --test or --test=..."""
+    if depth > 6:
+        return True
+    seg = [_ShellWord(tok, tok, False, False) for tok in tokens]
+    eff_seg, cmd_idx, nested_payloads, saw_unsafe_wrapper = _unwrap_segment_command(
+        seg, allow_leading_assignments=False
+    )
+    if saw_unsafe_wrapper:
+        return True
+    for pw in nested_payloads:
+        if _shell_invokes_node_test(pw.text, depth + 1, dynamic_eval=True):
+            return True
+    if cmd_idx is None:
+        return False
+    if _is_node_binary(eff_seg[cmd_idx].text):
+        lit_test, unsafe_exp = _segment_node_options_have_test(eff_seg, cmd_idx + 1)
+        return lit_test or unsafe_exp
+    if _binary_stem(eff_seg[cmd_idx].text) not in KNOWN_NON_WRAPPER_STEMS:
+        for j in range(cmd_idx + 1, len(eff_seg)):
+            if _is_node_binary(eff_seg[j].text):
+                lit_test, unsafe_exp = _segment_node_options_have_test(eff_seg, j + 1)
+                if lit_test or unsafe_exp:
+                    return True
+    return False
+
+
+def _find_command_subst_end(command_str: str, start: int) -> int:
+    depth = 1
+    j = start
+    sub_quote: str | None = None
+    length = len(command_str)
+    while j < length and depth > 0:
+        ch = command_str[j]
+        if sub_quote == "'":
+            if ch == "'":
+                sub_quote = None
+            j += 1
+            continue
+        if sub_quote == '"':
+            if ch == "\\" and j + 1 < length:
+                j += 2
+                continue
+            if ch == '"':
+                sub_quote = None
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < length:
+            j += 2
+            continue
+        if ch in ("'", '"'):
+            sub_quote = ch
+            j += 1
+            continue
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        j += 1
+    return j if depth == 0 else -1
+
+
+def _find_brace_end(command_str: str, start: int) -> int:
+    depth = 1
+    j = start
+    sub_quote: str | None = None
+    length = len(command_str)
+    while j < length and depth > 0:
+        ch = command_str[j]
+        if sub_quote == "'":
+            if ch == "'":
+                sub_quote = None
+            j += 1
+            continue
+        if sub_quote == '"':
+            if ch == "\\" and j + 1 < length:
+                j += 2
+                continue
+            if ch == '"':
+                sub_quote = None
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < length:
+            j += 2
+            continue
+        if ch in ("'", '"'):
+            sub_quote = ch
+            j += 1
+            continue
+        if ch == "$" and j + 1 < length and command_str[j + 1] == "(":
+            end_p = _find_command_subst_end(command_str, j + 2)
+            if end_p == -1:
+                return -1
+            j = end_p
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        j += 1
+    return j - 1 if depth == 0 else -1
+
+
+def _find_backtick_end(command_str: str, start: int) -> int:
+    j = start
+    length = len(command_str)
+    while j < length:
+        ch = command_str[j]
+        if ch == "\\" and j + 1 < length and command_str[j + 1] in ("\\", "`", "$"):
+            j += 2
+            continue
+        if ch == "`":
+            return j
+        j += 1
+    return -1
+
+
+def _parse_shell_segments(
+    command_str: str,
+    split_operators: bool = True,
+) -> tuple[list[list[_ShellWord]], bool]:
+    """Parse a shell command string into segments of _ShellWord tokens, stripping shell redirections."""
+    segments: list[list[_ShellWord]] = []
+    cur_seg: list[_ShellWord] = []
+    buf: list[str] = []
+    prefix_buf: list[str] = []
+    in_word = False
+    word_quoted = False
+    has_exp = False
+    can_split = False
+    in_redir_target = False
+    quote: str | None = None
+    idx = 0
+    length = len(command_str)
+
+    def append_lit(ch_val: str) -> None:
+        buf.append(ch_val)
+        if not has_exp:
+            prefix_buf.append(ch_val)
+
+    def reset_word_buffers() -> None:
+        nonlocal in_word, word_quoted, has_exp, can_split
+        buf.clear()
+        prefix_buf.clear()
+        in_word = False
+        word_quoted = False
+        has_exp = False
+        can_split = False
+
+    def flush_word() -> None:
+        nonlocal in_redir_target
+        if in_word:
+            if in_redir_target:
+                in_redir_target = False
+            else:
+                cur_seg.append(_ShellWord("".join(buf), "".join(prefix_buf), has_exp, can_split))
+            reset_word_buffers()
+
+    def flush_seg() -> None:
+        nonlocal in_redir_target
+        flush_word()
+        in_redir_target = False
+        if cur_seg:
+            segments.append(list(cur_seg))
+            cur_seg.clear()
+
+    def consume_dollar(unquoted: bool) -> tuple[int, bool]:
+        nonlocal in_word, has_exp, can_split
+        if idx + 1 < length and command_str[idx + 1] == "{":
+            end = _find_brace_end(command_str, idx + 2)
+            if end == -1:
+                return length, True
+            inner = command_str[idx + 2 : end]
+            if "$(" in inner or "`" in inner:
+                sub_segs, sub_bad = _parse_shell_segments(inner)
+                if sub_bad:
+                    return length, True
+                segments.extend(sub_segs)
+            in_word = True
+            has_exp = True
+            if unquoted or inner == "@" or inner.startswith(("@:", "@#", "@%", "@/")) or "[@]" in inner:
+                can_split = True
+            buf.append("$EXP")
+            return end + 1, False
+        if idx + 1 < length and command_str[idx + 1] == "(":
+            end_paren = _find_command_subst_end(command_str, idx + 2)
+            if end_paren == -1:
+                return length, True
+            inner_cmd = command_str[idx + 2 : end_paren - 1]
+            if not (inner_cmd.startswith("(") and inner_cmd.endswith(")")):
+                inner_segs, inner_bad = _parse_shell_segments(inner_cmd)
+                if inner_bad:
+                    return length, True
+                segments.extend(inner_segs)
+            in_word = True
+            has_exp = True
+            if unquoted:
+                can_split = True
+            buf.append("$EXP")
+            return end_paren, False
+        if idx + 1 < length and command_str[idx + 1] == "@":
+            in_word = True
+            has_exp = True
+            can_split = True
+            buf.append("$EXP")
+            return idx + 2, False
+        if unquoted and idx + 1 < length and command_str[idx + 1] in ("'", '"'):
+            in_word = True
+            has_exp = True
+            can_split = True
+            buf.append("$EXP")
+            return idx + 1, False
+        m_var = re.match(r"\$(?:[A-Za-z_][A-Za-z0-9_]*|[0-9*#?$!-])", command_str[idx:])
+        if m_var:
+            in_word = True
+            has_exp = True
+            if unquoted:
+                can_split = True
+            buf.append("$EXP")
+            return idx + m_var.end(), False
+        in_word = True
+        append_lit("$")
+        return idx + 1, False
+
+    def consume_backtick(unquoted: bool) -> tuple[int, bool]:
+        nonlocal in_word, has_exp, can_split
+        end_bt = _find_backtick_end(command_str, idx + 1)
+        if end_bt == -1:
+            return length, True
+        inner_segs, inner_bad = _parse_shell_segments(command_str[idx + 1 : end_bt])
+        if inner_bad:
+            return length, True
+        segments.extend(inner_segs)
+        in_word = True
+        has_exp = True
+        if unquoted:
+            can_split = True
+        buf.append("$EXP")
+        return end_bt + 1, False
+
+    while idx < length:
+        ch = command_str[idx]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                append_lit(ch)
+            idx += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and idx + 1 < length:
+                nxt = command_str[idx + 1]
+                if nxt == "\n":
+                    idx += 2
+                    continue
+                if nxt == "\r" and idx + 2 < length and command_str[idx + 2] == "\n":
+                    idx += 3
+                    continue
+                if nxt in ('"', "\\", "$", "`"):
+                    append_lit(nxt)
+                    idx += 2
+                    continue
+            if ch == '"':
+                quote = None
+                idx += 1
+                continue
+            if ch == "$":
+                idx, bad = consume_dollar(unquoted=False)
+                if bad:
+                    return segments, True
+                continue
+            if ch == "`":
+                idx, bad = consume_backtick(unquoted=False)
+                if bad:
+                    return segments, True
+                continue
+            if ch == "%":
+                m_pct = re.match(r"%[A-Za-z_][A-Za-z0-9_]*%", command_str[idx:])
+                if m_pct:
+                    has_exp = True
+                    buf.append("$EXP")
+                    idx += m_pct.end()
+                    continue
+            append_lit(ch)
+            idx += 1
+            continue
+
+        if ch == "\\" and idx + 1 < length:
+            nxt = command_str[idx + 1]
+            if nxt == "\n":
+                idx += 2
+                continue
+            if nxt == "\r" and idx + 2 < length and command_str[idx + 2] == "\n":
+                idx += 3
+                continue
+            if not split_operators or os.name != "nt" or nxt in ('"', "'"):
+                in_word = True
+                word_quoted = True
+                append_lit(nxt)
+                idx += 2
+                continue
+        if ch in ("'", '"'):
+            quote = ch
+            in_word = True
+            word_quoted = True
+            idx += 1
+            continue
+        if split_operators and ch == "#" and not in_word:
+            nl = command_str.find("\n", idx)
+            if nl == -1:
+                break
+            idx = nl
+            continue
+        if split_operators and ch == "&" and idx + 1 < length and command_str[idx + 1] == ">":
+            flush_word()
+            in_redir_target = True
+            idx += 3 if (idx + 2 < length and command_str[idx + 2] == ">") else 2
+            continue
+        if split_operators and ch in ("<", ">"):
+            if idx + 1 < length and command_str[idx + 1] == "(":
+                if in_word and not word_quoted and not has_exp and "".join(buf).isdigit():
+                    reset_word_buffers()
+                end_proc = _find_command_subst_end(command_str, idx + 2)
+                if end_proc == -1:
+                    return segments, True
+                inner_segs, inner_bad = _parse_shell_segments(command_str[idx + 2 : end_proc - 1])
+                if inner_bad:
+                    return segments, True
+                segments.extend(inner_segs)
+                in_word = True
+                append_lit("/dev/fd/0")
+                idx = end_proc
+                continue
+            if in_word:
+                raw_prefix_tok = "".join(buf)
+                is_io_num = not word_quoted and not has_exp and (
+                    raw_prefix_tok.isdigit()
+                    or bool(re.fullmatch(r"\{[A-Za-z_][A-Za-z0-9_]*\}", raw_prefix_tok))
+                )
+                if is_io_num:
+                    reset_word_buffers()
+                else:
+                    flush_word()
+            in_redir_target = True
+            if ch == "<":
+                if command_str[idx : idx + 3] in ("<<<", "<<-"):
+                    idx += 3
+                elif command_str[idx : idx + 2] in ("<<", "<&", "<>"):
+                    idx += 2
+                else:
+                    idx += 1
+            else:
+                if command_str[idx : idx + 2] in (">>", ">&", ">|"):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if split_operators and ch in (";", "|", "&", "\n", "(", ")"):
+            flush_seg()
+            idx += 1
+            continue
+        if ch.isspace():
+            flush_word()
+            idx += 1
+            continue
+        if ch == "$":
+            idx, bad = consume_dollar(unquoted=True)
+            if bad:
+                return segments, True
+            continue
+        if ch == "`":
+            idx, bad = consume_backtick(unquoted=True)
+            if bad:
+                return segments, True
+            continue
+        if ch == "%":
+            m_pct = re.match(r"%[A-Za-z_][A-Za-z0-9_]*%", command_str[idx:])
+            if m_pct:
+                in_word = True
+                has_exp = True
+                can_split = True
+                buf.append("$EXP")
+                idx += m_pct.end()
+                continue
+        in_word = True
+        append_lit(ch)
+        idx += 1
+
+    flush_seg()
+    return segments, quote is not None
+
+
+def _shell_invokes_node_test(command_str: str, depth: int = 0, dynamic_eval: bool = False) -> bool:
+    """Detect direct, wrapped, or shell-obfuscated node --test invocations while allowing safe option values."""
+    if depth > 6:
+        return True
+    segments, malformed = _parse_shell_segments(command_str)
+    lowered_all = command_str.lower()
+    mentions_node_or_test = ("node" in lowered_all) or ("--test" in command_str)
+    if malformed:
+        return mentions_node_or_test or dynamic_eval
+
+    has_prior_assignment = False
+    for seg in segments:
+        if seg and _is_env_assignment_word(seg[0]):
+            has_prior_assignment = True
+
+        eff_seg, cmd_idx, nested_payloads, saw_splittable_wrapper = _unwrap_segment_command(
+            seg, allow_leading_assignments=True
+        )
+        if saw_splittable_wrapper and (mentions_node_or_test or has_prior_assignment or dynamic_eval):
+            return True
+        for pw in nested_payloads:
+            if pw.has_exp and (mentions_node_or_test or has_prior_assignment or dynamic_eval):
+                return True
+            if _shell_invokes_node_test(pw.text, depth + 1, dynamic_eval=True):
+                return True
+        if cmd_idx is None:
+            continue
+
+        cmd_w = eff_seg[cmd_idx]
+        if not cmd_w.has_exp and cmd_w.text == "eval":
+            if any(w.has_exp for w in eff_seg[cmd_idx + 1 :]) and (
+                mentions_node_or_test or has_prior_assignment or dynamic_eval
+            ):
+                return True
+            eval_str = " ".join(w.text for w in eff_seg[cmd_idx + 1 :])
+            if _shell_invokes_node_test(eval_str, depth + 1, dynamic_eval=True):
+                return True
+            continue
+
+        if not cmd_w.has_exp and _is_node_binary(cmd_w.text):
+            lit_test, unsafe_exp = _segment_node_options_have_test(eff_seg, cmd_idx + 1)
+            if lit_test or unsafe_exp:
+                return True
+            continue
+
+        if cmd_w.has_exp:
+            if dynamic_eval:
+                return True
+            if "node" in cmd_w.text.lower() and ("--test" in cmd_w.text or cmd_w.can_split):
+                return True
+            if cmd_w.can_split and (mentions_node_or_test or has_prior_assignment):
+                return True
+            lit_test, unsafe_exp = _segment_node_options_have_test(eff_seg, cmd_idx + 1)
+            if lit_test or (unsafe_exp and (mentions_node_or_test or has_prior_assignment)):
+                return True
+            continue
+
+        if _binary_stem(cmd_w.text) not in KNOWN_NON_WRAPPER_STEMS:
+            for j in range(cmd_idx + 1, len(eff_seg)):
+                if not eff_seg[j].has_exp and _is_node_binary(eff_seg[j].text):
+                    lit_test, unsafe_exp = _segment_node_options_have_test(eff_seg, j + 1)
+                    if lit_test or unsafe_exp:
+                        return True
+    return False
+
+
+def _has_unguarded_node_test(cmd_arg: str | list[str], command_str: str, use_shell: bool) -> bool:
+    if not use_shell and isinstance(cmd_arg, list):
+        return _argv_invokes_node_test(cmd_arg)
+    return _shell_invokes_node_test(command_str)
 
 
 def terminate_process_tree(proc: subprocess.Popen[str]) -> None:
@@ -385,8 +1487,9 @@ def validate_plan_schema(plan: Any) -> dict[str, Any]:
         check_rule(isinstance(spec, dict), "node_tests must be an object")
         file, names = spec.get("file"), spec.get("names")
         check_rule(is_text(file) and bool(re.fullmatch(r"[A-Za-z0-9_./-]+", file))
-                   and not file.startswith(("/", "-")) and ".." not in file.split("/"),
-                   "node_tests requires a project-relative file")
+                   and not file.startswith(("/", "-"))
+                   and all(seg not in ("", ".", "..") for seg in file.split("/")),
+                   "node_tests requires a normalized project-relative file")
         check_rule(isinstance(names, list) and bool(names) and all(is_text(n) for n in names)
                    and len(set(names)) == len(names), "node_tests requires unique nonempty names")
     return plan
@@ -912,13 +2015,19 @@ def run_executable_gate(
                 ["node", "--test", spec["file"]],
                 ["node", "--test", "--test-reporter=tap", spec["file"]],
             ), "node_tests requires node --test FILE matching the plan, without --shell")
-            file = (paths.repo_root / spec["file"]).resolve()
+            cur = paths.repo_root
+            for part in spec["file"].split("/"):
+                cur = cur / part
+                check_rule(not cur.is_symlink(), "node_tests refuses symlinked test paths")
+            file = cur.resolve()
             check_rule(file.is_relative_to(paths.repo_root.resolve()), "Test file outside repository")
             guard = Path(__file__).resolve().with_name("node-guard.mjs")
             cmd_arg = ["node", str(guard), spec["file"], json.dumps(spec["names"])]
         elif gate_name == "behavior":
-            check_rule(not re.search(r"(?:^|[\s/\\])node(?:\.exe)?\s+--test(?:\s|$)", command_str),
-                       "Direct node --test behavior checks require a node_tests plan")
+            check_rule(
+                not _has_unguarded_node_test(cmd_arg, command_str, use_shell),
+                "Direct node --test behavior checks require a node_tests plan",
+            )
 
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":

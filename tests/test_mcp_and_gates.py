@@ -88,10 +88,148 @@ class LoxihartOverhaulTests(unittest.TestCase):
     def test_node_contract_rejects_unplanned_evidence(self) -> None:
         paths = checkpoint.resolve_paths(str(self.repo), "node-contract")
         plan = self._strict_plan()
-        plan["node_tests"] = {"file": "case.mjs", "names": ["one", "one"]}
-        with self.assertRaises(checkpoint.PawlError):
-            checkpoint.validate_plan_schema(plan)
-        plan["node_tests"]["names"] = ["one"]
+        for bad_spec in (
+            {"file": "case.mjs", "names": ["one", "one"]},
+            {"file": ".", "names": ["one"]},
+            {"file": "./case.mjs", "names": ["one"]},
+            {"file": "tests//case.mjs", "names": ["one"]},
+        ):
+            plan["node_tests"] = bad_spec
+            with self.assertRaises(checkpoint.PawlError):
+                checkpoint.validate_plan_schema(plan)
+        (self.repo / "runner.mjs").write_text("console.log(process.argv.slice(2).join(','));\n", encoding="utf-8")
+        unguarded_paths = checkpoint.resolve_paths(str(self.repo), "node-unguarded")
+        checkpoint.init_checkpoint(unguarded_paths, self._strict_plan())
+        checkpoint.snapshot_checkpoint(unguarded_paths)
+        for bypass_cmd in (
+            "node --test case.mjs",
+            "node --test=true case.mjs",
+            "node --no-warnings --test case.mjs",
+            "node '--test' case.mjs",
+            'node --no-warnings "--test" case.mjs',
+            "node --import hook.mjs --test case.mjs",
+            "node --test-name-pattern foo --test case.mjs",
+            "node --test-reporter tap --test case.mjs",
+            "/usr/bin/node --test case.mjs",
+            "env node --test case.mjs",
+            "env -i NODE_BIN=/usr/bin/node node --test case.mjs",
+            "env -u node node --test case.mjs",
+            "env --unset=node node --test case.mjs",
+            "env -iu node node --test case.mjs",
+            "env --block-signal node --test case.mjs",
+            "env --default-signal node --test case.mjs",
+            "env --ignore-signal node --test case.mjs",
+            "env -S node --test case.mjs",
+            "env --split-string=node --test case.mjs",
+            "env -iS node --test case.mjs",
+            "env -Snode --test case.mjs",
+            "/usr/bin/time -f node node --test case.mjs",
+            "timeout 60 node --test case.mjs",
+            "timeout -k 5 60 env -u node node --test case.mjs",
+            "sh -c 'node --test case.mjs'",
+            "bash -c 'exec -a node node --test case.mjs'",
+            'bash -lc "node --test case.mjs"',
+        ):
+            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=bypass_cmd):
+                checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", bypass_cmd)
+        for shell_bypass in (
+            "node --test case.mjs",
+            "node --test=true case.mjs",
+            "node --no-warnings 2>/dev/null --test case.mjs",
+            "node --no-warnings 2> /dev/null --test case.mjs",
+            "node --no-warnings >/dev/null 2>&1 --test case.mjs",
+            "node --no-warnings &>/dev/null --test case.mjs",
+            "node runner.mjs 2>$(node --test case.mjs)",
+            "node${IFS}--test case.mjs",
+            "node$IFS--test case.mjs",
+            "n'o'de --'t'est case.mjs",
+            "a=--test; node $a case.mjs",
+            'OPT=--test; node "$OPT" case.mjs',
+            'OPT=test; node "--$OPT" case.mjs',
+            'VAL="x --test"; node --title=$VAL case.mjs',
+            'VAL="x --test"; node --title $VAL case.mjs',
+            "n=node; $n --test case.mjs",
+            "env -u node node --test case.mjs",
+            "env --block-signal node --test case.mjs",
+            "env -S node --test case.mjs",
+            "env --split-string=node --test case.mjs",
+            "env -iS node --test case.mjs",
+            "/usr/bin/time -f node node --test case.mjs",
+            "node --test-name-pattern foo --test case.mjs",
+            "sh -c 'node --test case.mjs'",
+            "sh -c -- 'node --test case.mjs'",
+            "bash -c 'exec -a node node --test case.mjs'",
+            'CMD="node --test case.mjs"; sh -c "$CMD"',
+        ):
+            with self.assertRaisesRegex(checkpoint.PawlError, "node_tests", msg=shell_bypass):
+                checkpoint.run_executable_gate(
+                    unguarded_paths, "behavior", "runner", "impl", shell_bypass, use_shell=True
+                )
+        for allowed_cmd in (
+            "node runner.mjs --test",
+            "node runner.mjs node --test",
+            'node -e "console.log(\' --test \')"',
+            "node --test-reporter=tap runner.mjs",
+            'node --title="behavior" runner.mjs',
+        ):
+            self.assertFalse(
+                checkpoint._has_unguarded_node_test(
+                    checkpoint.split_command_args(allowed_cmd), allowed_cmd, False
+                ),
+                msg=allowed_cmd,
+            )
+            self.assertFalse(checkpoint._has_unguarded_node_test(allowed_cmd, allowed_cmd, True), msg=allowed_cmd)
+            if shutil.which("node"):
+                res = checkpoint.run_executable_gate(unguarded_paths, "behavior", "runner", "impl", allowed_cmd)
+                self.assertEqual(res["verdict"], "pass", msg=allowed_cmd)
+        allowed_posix_shell = (
+            'TITLE=behavior; node --title="$TITLE" runner.mjs',
+            'TITLE="my --test title"; node --title="$TITLE" runner.mjs',
+            'TITLE=behavior; node "--title=$TITLE" runner.mjs',
+            'TITLE=behavior; node --title "$TITLE" runner.mjs',
+            'MSG=ok; node -e "console.log(\'$MSG\')"',
+            "env -u node node runner.mjs --test",
+            'env -S "node runner.mjs" --test',
+            "node runner.mjs 2>/dev/null --test",
+            "sh -c 'TITLE=behavior; node --title=\"$TITLE\" runner.mjs'",
+        )
+        for shell_cmd in allowed_posix_shell:
+            self.assertFalse(checkpoint._has_unguarded_node_test(shell_cmd, shell_cmd, True), msg=shell_cmd)
+        if shutil.which("node"):
+            for allowed_shell in ("node runner.mjs --test", 'node -e "console.log(\' --test \')"'):
+                res = checkpoint.run_executable_gate(
+                    unguarded_paths, "behavior", "runner", "impl", allowed_shell, use_shell=True
+                )
+                self.assertEqual(res["verdict"], "pass", msg=allowed_shell)
+            if os.name != "nt":
+                for shell_cmd in allowed_posix_shell:
+                    res = checkpoint.run_executable_gate(
+                        unguarded_paths, "behavior", "runner", "impl", shell_cmd, use_shell=True
+                    )
+                    self.assertEqual(res["verdict"], "pass", msg=shell_cmd)
+        if os.name != "nt":
+            nested_dir = self.repo / "nested_tests"
+            nested_dir.mkdir()
+            real_case = nested_dir / "real_case.mjs"
+            real_case.write_text(
+                "import test from 'node:test';test('one',t=>{t.plan(1);t.assert.strictEqual(1,1)});\n",
+                encoding="utf-8",
+            )
+            os.symlink("real_case.mjs", nested_dir / "linked_case.mjs")
+            os.symlink(nested_dir, self.repo / "linked_dir", target_is_directory=True)
+            for idx, sym_rel in enumerate(("nested_tests/linked_case.mjs", "linked_dir/real_case.mjs")):
+                sym_plan = self._strict_plan()
+                sym_plan["node_tests"] = {"file": sym_rel, "names": ["one"]}
+                sym_paths = checkpoint.resolve_paths(str(self.repo), f"node-symlink-{idx}")
+                checkpoint.init_checkpoint(sym_paths, sym_plan)
+                checkpoint.snapshot_checkpoint(sym_paths)
+                with self.assertRaisesRegex(checkpoint.PawlError, "symlinked", msg=sym_rel):
+                    checkpoint.run_executable_gate(
+                        sym_paths, "behavior", "runner", "impl", f"node --test {sym_rel}"
+                    )
+            (self.repo / "linked_dir").unlink()
+            shutil.rmtree(nested_dir)
+        plan["node_tests"] = {"file": "case.mjs", "names": ["one"]}
         checkpoint.init_checkpoint(paths, plan)
         checkpoint.snapshot_checkpoint(paths)
         for command in ("node --test other.mjs", "echo ok"):
@@ -105,12 +243,19 @@ class LoxihartOverhaulTests(unittest.TestCase):
         major = int(subprocess.check_output(["node", "-p", "process.versions.node.split('.')[0]"]))
         if major < 24:
             self.skipTest("Node 24+ required")
+        (self.repo / "imported_helper.mjs").write_text(
+            "import test from 'node:test';test('one',t=>{t.plan(1);t.assert.strictEqual([1].length,1)});\n",
+            encoding="utf-8",
+        )
         for label, body, verdict in [
             ("empty", "", "fail"),
             ("skip", "test.skip('one',()=>{});", "fail"),
             ("noop", "test('one',()=>{});", "fail"),
             ("caught", "test('one',t=>{try{t.assert.ok(false)}catch{}});", "fail"),
             ("async", "test('one',async t=>{await t.assert.rejects(Promise.reject(Error()))});", "pass"),
+            ("destructured", "test('one',t=>{t.plan(1);const {strictEqual}=t.assert;strictEqual([1].length,1)});", "pass"),
+            ("floating", "test('one',t=>{t.assert.rejects(new Promise(()=>{}))});", "fail"),
+            ("imported", "import './imported_helper.mjs';", "fail"),
             ("wrong", "test('other',()=>{});", "fail"),
             ("mixed", "test('one',()=>{});test.skip('two',()=>{});", "fail"),
             ("failed", "test('one',t=>t.assert.ok(false));", "fail"),
@@ -130,6 +275,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
                 log = (paths.cp_dir / res["artifacts"][0]).read_text(encoding="utf-8")
                 if label == "trivial":
                     self.assertIn("TRUTHINESS_ONLY", log)
+                if label == "imported":
+                    self.assertIn("UNSUPPORTED_EVENT", log)
                 self.assertIn('"coverage":"' + ("MATCH" if verdict == "pass" else "BLOCK") + '"', log)
 
     def test_executable_run_gate_passes(self) -> None:

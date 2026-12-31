@@ -1,14 +1,19 @@
 // Local coverage check for one trusted, flat node:test file. Does not sign or approve releases.
 import {run} from 'node:test';
 import {resolve} from 'node:path';
-import {statSync} from 'node:fs';
+import {realpathSync, statSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
+const toPath=p=>typeof p==='string' && p.startsWith('file://') ? fileURLToPath(p) : p;
 const [file,manifest]=process.argv.slice(2);
-const required=JSON.parse(manifest);
+let required=null;
+try { required=JSON.parse(manifest); } catch { required=null; }
+const st=file ? statSync(file,{throwIfNoEntry:false}) : undefined;
 if(!file || !Array.isArray(required) || !required.length || required.some(x=>typeof x!=='string' || !x.trim()) ||
-   new Set(required).size!==required.length || !statSync(file).isFile()){
+   new Set(required).size!==required.length || !st || !st.isFile()){
   console.error('Expected a trusted test file and unique required test names');
   process.exit(2);
 }
+const canonicalTarget=realpathSync(file);
 const rows=[], reasons=new Set();
 const hook = new URL('./assertion-hook.mjs', import.meta.url);
 const tag = crypto.randomUUID();
@@ -23,8 +28,12 @@ for await(const {type,data} of run({files:[resolve(file)],execArgv:['--import',h
   }
   if(type==='test:summary' && !data.file){done=data; summaries++;}
   if(type!=='test:pass' && type!=='test:fail') continue;
-  if(!data.entryFile || resolve(data.entryFile)!==resolve(file) ||
-    data.nesting!==0 || data.details?.type!=='test') reasons.add('UNSUPPORTED_EVENT');
+  let sameEntry=false;
+  try {
+    sameEntry=Boolean(data.entryFile) && realpathSync(toPath(data.entryFile))===canonicalTarget &&
+              Boolean(data.file) && realpathSync(toPath(data.file))===canonicalTarget;
+  } catch { sameEntry=false; }
+  if(!sameEntry || data.nesting!==0 || data.details?.type!=='test') reasons.add('UNSUPPORTED_EVENT');
   const state=data.skip!==undefined && data.skip!==false?'SKIP':data.todo!==undefined && data.todo!==false?'TODO':type==='test:fail'?'FAIL':'PASS';
   rows.push({name:data.name,state});
   if(state!=='PASS')reasons.add(state);
