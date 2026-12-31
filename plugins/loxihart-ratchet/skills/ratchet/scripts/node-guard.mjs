@@ -37,6 +37,7 @@ for(const row of rows){
   row.assertions=receipts.get(row.name) ?? [];
   if(row.state!=='PASS') continue;
   if(!row.assertions.length) reasons.add('NO_ASSERTIONS');
+  else if(row.assertions.every(call=>call.method==='ok')) reasons.add('TRUTHINESS_ONLY');
   if(row.assertions.some(call=>call.state!=='PASS')) reasons.add('ASSERTION_NOT_PASSED');
 }
 for(const id of required){

@@ -114,7 +114,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
             ("wrong", "test('other',()=>{});", "fail"),
             ("mixed", "test('one',()=>{});test.skip('two',()=>{});", "fail"),
             ("failed", "test('one',t=>t.assert.ok(false));", "fail"),
-            ("pass", "test('one',t=>{t.plan(1);t.assert.ok(true)});", "pass"),
+            ("trivial", "test('one',t=>{t.plan(1);t.assert.ok(true)});", "fail"),
+            ("pass", "test('one',t=>{t.plan(1);t.assert.strictEqual([1].length,1)});", "pass"),
         ]:
             with self.subTest(label=label):
                 (self.repo / "case.mjs").write_text("import test from 'node:test';" + body, encoding="utf-8")
@@ -127,6 +128,8 @@ class LoxihartOverhaulTests(unittest.TestCase):
                 res = checkpoint.run_executable_gate(paths, "behavior", "runner", "impl", "node --test case.mjs")
                 self.assertEqual(res["verdict"], verdict)
                 log = (paths.cp_dir / res["artifacts"][0]).read_text(encoding="utf-8")
+                if label == "trivial":
+                    self.assertIn("TRUTHINESS_ONLY", log)
                 self.assertIn('"coverage":"' + ("MATCH" if verdict == "pass" else "BLOCK") + '"', log)
 
     def test_executable_run_gate_passes(self) -> None:

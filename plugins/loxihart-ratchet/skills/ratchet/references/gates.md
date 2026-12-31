@@ -85,3 +85,9 @@ The guard runs trusted code and does not provide isolation or authorize release.
 Other plans using shell wrappers or package scripts retain exit-code semantics.
 When delegating to an external verifier, require that verifier to enforce its
 own approved test list. UI, independent reviews and approval remain separate.
+
+Each guarded test must include at least one completed assertion beyond
+`t.assert.ok`. A truthiness-only test blocks with `TRUTHINESS_ONLY`, even
+for a real predicate. Compare the observed outcome with a reviewed expected
+value or check an expected exception. Constant comparisons can still pass.
+Use fault injection to check that the assertion detects a changed outcome.
