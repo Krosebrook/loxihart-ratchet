@@ -95,10 +95,6 @@ NODE_SEPARATE_VALUE_OPTIONS: frozenset[str] = frozenset({
     "--snapshot-blob",
     "--build-snapshot-config",
     "--experimental-sea-config",
-    "--experimental-policy",
-    "--policy-integrity",
-    "--trace-event-file-pattern",
-    "--experimental-config-file",
     "--trace-event-categories",
     "--trace-event-file-pattern",
     "--experimental-config-file",
@@ -336,8 +332,11 @@ def _segment_node_options_have_test(seg: list[_ShellWord], start_idx: int) -> tu
         if tok in NODE_SEPARATE_VALUE_OPTIONS:
             if idx + 1 >= len(seg):
                 return False, False
-            if seg[idx + 1].can_split:
+            nxt_w = seg[idx + 1]
+            if nxt_w.can_split:
                 return False, True
+            if not nxt_w.has_exp and (nxt_w.text == "--test" or nxt_w.text.startswith("--test=")):
+                return True, False
             idx += 2
             continue
         idx += 1
