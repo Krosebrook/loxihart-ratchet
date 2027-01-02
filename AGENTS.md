@@ -28,7 +28,7 @@ CI also runs `gitleaks` (`8.21.2`, SHA-256 verified) with `gitleaks git --redact
 
 ## Do-Not-Touch Boundaries
 
-- Do **not** overwrite or weaken `.github/workflows/validate.yml`.
+- Do **not** overwrite or weaken `.github/workflows/validate.yml` without explicit instruction.
 - Preserve `prev_sha256 -> event_sha256` hash-chain invariants and zero-mutation behavior during gate test runs.
 - Keep `scripts/pawl_mcp.py` free of third-party runtime dependencies.
 
